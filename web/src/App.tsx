@@ -9,6 +9,7 @@ import { IconArrowDown, IconArrowUp, IconMaximize, IconRestore } from "./icons";
 import { applyTheme, cacheTheme } from "./theme";
 import { Approvals, type DecisionState } from "./components/Approvals";
 import { Inbox } from "./components/Inbox";
+import { Memories } from "./components/Memories";
 import { RoomList } from "./components/RoomList";
 import { RoomView } from "./components/RoomView";
 import { claimDesktopNotice } from "./notify";
@@ -442,6 +443,7 @@ export function App() {
             <li><kbd>Esc</kbd> 최대화한 영역을 원래 크기로</li>
           </ul>
         </details>
+        {me && <Memories api={me.api} />}
         <button type="button" className="btn btn--small" onClick={() => setSettingsOpen(true)}>꾸미기</button>
         {me && <a className="btn btn--small btn--ghost" href={me.logout_url}>로그아웃</a>}
       </div>
