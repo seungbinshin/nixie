@@ -18,7 +18,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from google.protobuf.json_format import MessageToDict
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictBool
 
 from a2a.helpers import get_data_parts
 from a2a.server.agent_execution.agent_executor import AgentExecutor
@@ -39,6 +39,7 @@ from .agent import ConflictError, NixieAgent
 from .profile import PROFILE_EXTENSION, ProfileError, load_profile, save_profile
 from .peer import PeerError
 from .policy import PolicyError
+from .timeutil import parse
 
 log = logging.getLogger("nixie")
 
@@ -130,9 +131,19 @@ class AskIn(BaseModel):
     question: str
 
 
-class MemoryIn(BaseModel):
+class MemoryPatch(BaseModel, extra="forbid"):
+    source: str = Field(default="owner", min_length=1, max_length=128)
+    confidence: float | None = Field(default=None, ge=0, le=1, strict=True, allow_inf_nan=False)
+    valid_from: str | None = None
+    valid_to: str | None = None
+    pinned: StrictBool = False
+    user_confirmed: StrictBool = False
+
+
+class MemoryIn(MemoryPatch, extra="ignore"):
     text: str
     visibility: str = "private"
+    supersedes_id: str | None = None
 
 
 class ReadIn(BaseModel):
@@ -280,9 +291,32 @@ def create_app(agent: NixieAgent) -> FastAPI:
     async def memories() -> list[dict[str, Any]]:
         return agent.store.memories()
 
+    def memory_fields(body: MemoryPatch) -> dict[str, Any]:
+        # Omitted fields stay untouched. Explicit null clears a confidence or date.
+        fields = body.model_dump(exclude_unset=True)
+        for name in ("valid_from", "valid_to"):
+            if fields.get(name) is not None:
+                fields[name] = parse(fields[name], agent.cfg.tz)
+        return fields
+
     @app.post("/owner/memories", dependencies=[Depends(owner)])
     async def add_memory(body: MemoryIn) -> dict[str, str]:
-        return {"id": agent.store.add_memory(body.text, body.visibility)}
+        try:
+            return {"id": agent.store.add_memory(**memory_fields(body))}
+        except (ValueError, OverflowError) as e:
+            raise HTTPException(422, str(e)) from e
+
+    @app.patch("/owner/memories/{mid}", dependencies=[Depends(owner)])
+    async def update_memory(mid: str, body: MemoryPatch) -> dict[str, Any]:
+        try:
+            fields = memory_fields(body)
+            if not fields:
+                raise HTTPException(422, "No memory metadata supplied")
+            return agent.store.update_memory_metadata(mid, **fields)
+        except KeyError as e:
+            raise HTTPException(404, "Unknown memory") from e
+        except (ValueError, OverflowError) as e:
+            raise HTTPException(422, str(e)) from e
 
     @app.get("/owner/events", dependencies=[Depends(owner)])
     async def events() -> list[dict[str, Any]]:

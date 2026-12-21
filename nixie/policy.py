@@ -50,9 +50,14 @@ class Policy:
     def needs_approval(self, peer: Peer, intent: str) -> bool:
         return intent == "meeting.propose" and SCOPE_AUTO_ACCEPT not in peer.scopes
 
-    def shareable_facts(self, peer: Peer, extra: list[Fact] | None = None) -> list[str]:
+    @staticmethod
+    def allowed_visibility(peer: Peer) -> set[str]:
         allowed = {"public"}
         if SCOPE_PROFILE_TRUSTED in peer.scopes:
             allowed.add("trusted")
+        return allowed
+
+    def shareable_facts(self, peer: Peer, extra: list[Fact] | None = None) -> list[str]:
+        allowed = self.allowed_visibility(peer)
         facts = list(self.cfg.facts) + list(extra or [])
         return [f.text for f in facts if f.visibility in allowed]

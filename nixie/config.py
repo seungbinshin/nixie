@@ -31,6 +31,18 @@ class Fact:
     visibility: str = "private"  # private | trusted | public
 
 
+@dataclass(frozen=True)
+class MemoryBudget:
+    max_chars: int = 1600
+    max_items: int = 8
+
+    def __post_init__(self):
+        for name, cap in (("max_chars", 8192), ("max_items", 32)):
+            value = getattr(self, name)
+            if type(value) is not int or not 0 <= value <= cap:
+                raise ValueError(f"memory_context.{name} must be an integer from 0 to {cap}")
+
+
 @dataclass
 class LLMSettings:
     base_url: str | None = None  # OpenAI-compatible endpoint, e.g. http://host:8000/v1
@@ -94,6 +106,7 @@ class AgentConfig:
     persona: str = "hynix"
     sso_user: str = ""  # identity from the SSO proxy (X-Auth-Request-User) that owns this agent
     ingest_token: str = ""  # service token for in-house collection adapters (mail, approvals, ...)
+    memory_context: MemoryBudget = field(default_factory=MemoryBudget)
 
     @property
     def workspace(self) -> Path:
@@ -223,4 +236,5 @@ def load_config(path: str | Path) -> AgentConfig:
         persona=raw.get("persona", "hynix"),
         sso_user=_env(raw.get("sso_user")) or raw["agent_id"],
         ingest_token=_env(raw.get("ingest_token")) or "",
+        memory_context=MemoryBudget(**raw.get("memory_context", {})),
     )

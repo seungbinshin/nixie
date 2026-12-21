@@ -119,7 +119,8 @@ class WorkArchive:
         return self.render(doc, titles)
 
     # ------------------------------------------------------------------ read
-    def search(self, query: str, limit: int = 10, topic: str | None = None) -> list[dict[str, Any]]:
+    def search(self, query: str, limit: int = 10, topic: str | None = None, *,
+               exclude_tag: str | None = None) -> list[dict[str, Any]]:
         """Token match with weights (title 3, topic/tags 2, body 1); newest first on ties.
 
         Korean particles at the end of a word are removed ("회의실을" -> "회의실"), so short words match.
@@ -127,7 +128,7 @@ class WorkArchive:
         toks = _tokens(query or "")
         out = []
         for i, d in enumerate(self.store.archive_docs()):
-            if topic and d["topic"] != topic:
+            if (topic and d["topic"] != topic) or exclude_tag in d["tags"]:
                 continue
             title, meta, body = d["title"].lower(), (d["topic"] + " " + " ".join(d["tags"])).lower(), d["body"].lower()
             score = sum(3 * (t in title) + 2 * (t in meta) + (t in body) for t in toks) if toks else 1

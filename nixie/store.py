@@ -14,10 +14,12 @@ import json
 import sqlite3
 import threading
 import uuid
-from datetime import datetime
+from collections.abc import Iterator
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import memory_store
 from .timeutil import now_iso, utc_iso
 
 SCHEMA = """
@@ -39,7 +41,7 @@ CREATE TABLE IF NOT EXISTS archive (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TE
 CREATE TRIGGER IF NOT EXISTS archive_no_update BEFORE UPDATE ON archive BEGIN SELECT RAISE(ABORT, 'archive is read-only'); END;
 CREATE TRIGGER IF NOT EXISTS archive_no_delete BEFORE DELETE ON archive BEGIN SELECT RAISE(ABORT, 'archive is read-only'); END;
 CREATE INDEX IF NOT EXISTS transcript_peer ON transcript (peer, id);
-"""
+""" + memory_store.SCHEMA
 
 # Columns added after the first release (ALTER TABLE on old disks).
 MIGRATIONS = {"approvals": {"decision": "TEXT", "decided_at": "TEXT", "result": "TEXT"}}
@@ -91,13 +93,71 @@ class Store:
         self._db.execute("INSERT INTO changes (ts, topic, ref) VALUES (?,?,?)", (_now(), topic, ref))
 
     # ---------------------------------------------------------------- memories
-    def add_memory(self, text: str, visibility: str = "private") -> str:
-        mid = uuid.uuid4().hex[:12]
-        self._exec("INSERT INTO memories VALUES (?,?,?,?)", (mid, text, visibility, _now()))
+    def add_memory(self, text: str, visibility: str = "private", *, source: str = "owner",
+                   confidence: float | None = None, valid_from: str | datetime | None = None,
+                   valid_to: str | datetime | None = None, supersedes_id: str | None = None,
+                   pinned: bool = False, user_confirmed: bool = False) -> str:
+        if not isinstance(text, str) or not text.strip() or visibility not in ("private", "trusted", "public"):
+            raise ValueError("invalid memory text or visibility")
+        mid, created = uuid.uuid4().hex[:12], _now()
+        with self._lock, self._db:
+            self._db.execute("INSERT INTO memories (id, text, visibility, created) VALUES (?,?,?,?)",
+                             (mid, text, visibility, created))
+            memory_store.save(self._db, mid, created=created, source=source, confidence=confidence,
+                              valid_from=valid_from, valid_to=valid_to, supersedes_id=supersedes_id,
+                              pinned=pinned, user_confirmed=user_confirmed)
         return mid
 
     def memories(self) -> list[dict[str, Any]]:
-        return [dict(r) for r in self._exec("SELECT * FROM memories ORDER BY created")]
+        return [memory_store.unpack(r) for r in self._exec(memory_store.SELECT + " ORDER BY m.created, m.rowid")]
+
+    def update_memory_metadata(self, mid: str, **patch: Any) -> dict[str, Any]:
+        if patch.keys() - set(memory_store.EDITABLE):
+            raise ValueError("unknown or immutable memory field")
+        lookup = memory_store.SELECT + " WHERE m.id = ?"
+        with self._lock, self._db:
+            # Serialize read-modify-write even when two Store instances share a disk.
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._db.execute(lookup, (mid,)).fetchone()
+            if row is None:
+                raise KeyError(mid)
+            current = memory_store.unpack(row)
+            merged = {key: current[key] for key in memory_store.EDITABLE} | patch
+            memory_store.save(self._db, mid, created=current["created"], supersedes_id=current["supersedes_id"],
+                              superseded_by_id=current["superseded_by_id"], **merged)
+            return memory_store.unpack(self._db.execute(lookup, (mid,)).fetchone())
+
+    def active_memories(self, *, at: datetime | None = None, visibilities: set[str] | None = None,
+                        max_chars: int | None = None) -> Iterator[dict[str, Any]]:
+        """Stream eligible memories. Once a successor starts, expiry never revives its predecessor."""
+        instant = memory_store.timestamp(at if at is not None else datetime.now(timezone.utc))
+        sql = memory_store.SELECT + """
+            WHERE (d.valid_from IS NULL OR d.valid_from <= ?)
+              AND (d.valid_to IS NULL OR d.valid_to > ?)
+              AND (successor.memory_id IS NULL OR successor.valid_from > ?)
+        """
+        args = [instant, instant, instant]
+        if visibilities is not None:
+            if not visibilities:
+                return
+            sql += " AND m.visibility IN (" + ",".join("?" for _ in visibilities) + ")"
+            args.extend(visibilities)
+        if max_chars is not None:
+            sql += " AND length(m.text) <= ?"
+            args.append(max_chars)
+        with self._lock:
+            cursor = self._db.execute(sql + " ORDER BY m.created, m.rowid", args)
+        try:
+            while True:
+                with self._lock:
+                    rows = cursor.fetchmany(64)
+                if not rows:
+                    break
+                for row in rows:
+                    yield memory_store.unpack(row)
+        finally:
+            with self._lock:
+                cursor.close()
 
     # ---------------------------------------------------------------- events (start/end in UTC)
     def add_event(self, title: str, start: datetime, end: datetime, with_peer: str | None) -> str:
