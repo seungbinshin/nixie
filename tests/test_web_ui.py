@@ -288,3 +288,37 @@ def test_pwa_installable_and_sso_redirect(stack, browser, pw, tmp_path):
     page.wait_for_url("**/oauth2/start?rd=*", timeout=15000)  # (no oauth2-proxy in this test: 404 after that)
     assert page.url.endswith("/oauth2/start?rd=%2F%3Froom%3Duser3~user4"), page.url
     ctx.close()
+
+
+def test_owner_memory_create_confirm_replace_and_read_on_mobile(stack, browser):
+    gw, _ = stack
+    ctx, page, errors = open_as(browser, gw, "user5")
+    try:
+        page.get_by_role("button", name="메모리", exact=True).click()
+        dialog = page.get_by_role("dialog", name="내 메모리")
+        dialog.get_by_role("button", name="새 메모리").click()
+        page.locator('textarea[name="text"]').fill("회의는 월요일")
+        page.locator('input[name="confidence"]').fill("0.85")
+        page.get_by_role("button", name="저장", exact=True).click()
+        dialog.get_by_text("회의는 월요일", exact=True).click()
+        page.get_by_label("직접 확인함").check()
+        page.get_by_label("고정", exact=True).check()
+        page.get_by_role("button", name="저장", exact=True).click()
+        dialog.get_by_text("고정 · 확인 완료").click()
+        page.get_by_role("button", name="새 내용으로 대체").click()
+        page.locator('textarea[name="text"]').fill("회의는 화요일")
+        page.get_by_role("button", name="대체 저장").click()
+        dialog.get_by_text("대체됨 · 고정").wait_for()
+        page.get_by_role("button", name="닫기", exact=True).click()
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.get_by_role("button", name="메모리", exact=True).click()
+        dialog.get_by_text("회의는 화요일", exact=True).click()
+        page.get_by_text("이전 내용 · 회의는 월요일").wait_for()
+        assert page.evaluate("document.querySelector('dialog[open]').scrollWidth <= innerWidth")
+        rows = get(f"{gw}/u/user5/owner/memories", headers=sso("user5")).json()
+        first, second = rows[-2:]
+        assert first["confidence"] == 0.85 and first["pinned"] and first["user_confirmed"]
+        assert first["superseded_by_id"] == second["id"] and second["supersedes_id"] == first["id"]
+        assert second["visibility"] == "private" and not errors
+    finally:
+        ctx.close()
