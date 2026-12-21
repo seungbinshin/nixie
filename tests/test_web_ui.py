@@ -322,3 +322,48 @@ def test_owner_memory_create_confirm_replace_and_read_on_mobile(stack, browser):
         assert second["visibility"] == "private" and not errors
     finally:
         ctx.close()
+
+
+def test_wiki_episode_filters_and_chat_evidence(stack, browser):
+    gw, _ = stack
+    ctx, page, errors = open_as(browser, gw, "user5", "/?wiki", viewport={"width": 390, "height": 844})
+    try:
+        page.get_by_role("button", name="새 에피소드").click()
+        dialog = page.get_by_role("dialog", name="새 에피소드")
+        dialog.get_by_label("제목").fill("분기점검 기록")
+        dialog.get_by_label("주제").fill("운영")
+        dialog.get_by_label("에피소드 유형").select_option("decision")
+        dialog.get_by_label("태그").fill("회고, 운영팀")
+        dialog.get_by_label("출처").fill("점검 회의")
+        dialog.get_by_label("내용").fill("격주 목요일에 진행")
+        assert dialog.evaluate("el => el.scrollWidth <= innerWidth")
+        dialog.get_by_role("button", name="보관").click()
+        page.locator("#main-h", has_text="분기점검 기록").wait_for()
+        doc_id = page.url.split("?wiki=")[-1]
+        page.locator(".wiki-doc", has_text="격주 목요일에 진행").wait_for()
+        page.locator(".conv-head a", has_text="업무 위키").click()
+        page.locator(".wiki-filters summary").click()
+        page.get_by_label("문서 종류").select_option("episode")
+        page.get_by_label("에피소드 유형").select_option("decision")
+        page.get_by_label("출처", exact=True).fill("점검 회의")
+        page.get_by_label("시작일 (KST)").fill("2000-01-01")
+        page.get_by_label("종료일 (KST)").fill("2099-12-31")
+        page.get_by_label("다양한 주제와 출처 우선").check()
+        page.get_by_label("태그").fill("미등록")
+        page.get_by_text("맞는 문서가 없습니다.").wait_for()
+        page.get_by_label("태그").fill("회고")
+        page.locator(".wiki-item", has_text="분기점검 기록").wait_for()
+        assert page.locator(".wiki-item").count() == 1
+        assert page.locator(".wiki-filters").evaluate("el => el.scrollWidth <= innerWidth")
+        page.goto(gw + "/")
+        box = page.locator("#composer-input")
+        box.fill("/wiki 분기점검")
+        box.press("Enter")
+        page.get_by_text("참고 문서 1건", exact=True).click()
+        link = page.get_by_role("link", name=doc_id, exact=True)
+        assert link.get_attribute("href") == "/?wiki=" + doc_id
+        link.click()
+        page.locator("#main-h", has_text="분기점검 기록").wait_for()
+        assert not errors, errors
+    finally:
+        ctx.close()

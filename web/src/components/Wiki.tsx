@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { ApiError, request } from "../api";
 import { hrefFor } from "../route";
 import { kstFull, kstShort } from "../time";
@@ -6,8 +6,9 @@ import { IconBack, IconFollowUp } from "../icons";
 import { Markdown } from "./Markdown";
 import type { WikiDoc, WikiItem, WikiList } from "../types";
 import { canWrite, chooseFolder, folderSupported, savedFolder, syncBundle, type Bundle, type SyncResult } from "../wikiSync";
+import { emptyFilters, EpisodeDialog, KIND, WikiFilters, WikiMeta } from "./WikiControls";
 
-const KIND: Record<string, string> = { task: "작업", approval: "승인", meeting: "일정", note: "후속 메모" };
+const PAGE_SIZE = 50;
 
 interface Props {
   api: string;
@@ -20,7 +21,12 @@ interface Props {
 /** Work archive as a wiki. Documents are read-only; a follow-up note becomes a new document. */
 export function Wiki({ api, docId, version, onNavigate, say }: Props) {
   const [q, setQ] = useState("");
-  const [topic, setTopic] = useState<string>("");
+  const [topic, setTopic] = useState("");
+  const [filters, setFilters] = useState(emptyFilters);
+  const [offset, setOffset] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [creating, setCreating] = useState(false);
+  const invalidDates = !!(filters.since && filters.until && filters.since > filters.until);
   const [list, setList] = useState<WikiList | null>(null);
   const [doc, setDoc] = useState<WikiDoc | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -29,27 +35,49 @@ export function Wiki({ api, docId, version, onNavigate, say }: Props) {
   const [sync, setSync] = useState<SyncResult | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [folder, setFolder] = useState<string | null>(null);
-  const timer = useRef<number | undefined>();
 
-  // list (debounced search)
+  // Cancel both the debounce timer and any in-flight search when the criteria change.
   useEffect(() => {
-    if (docId) return;
-    window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => {
-      const qs = new URLSearchParams({ q, ...(topic ? { topic } : {}) });
-      request<WikiList>(`${api}/archive?${qs}`).then(setList).catch(() => setError("목록을 불러오지 못했습니다."));
-    }, 250);
-    return () => window.clearTimeout(timer.current);
-  }, [api, docId, q, topic, version]);
-
-  useEffect(() => {
-    if (!docId) {
-      setDoc(null);
-      return;
-    }
+    if (docId || invalidDates) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoading(true);
     setError(null);
-    request<WikiDoc>(`${api}/archive/${encodeURIComponent(docId)}`).then(setDoc).catch((e) =>
-      setError(e instanceof ApiError && e.status === 404 ? "이 문서를 찾을 수 없습니다." : "문서를 불러오지 못했습니다."));
+    const timer = window.setTimeout(async () => {
+      const qs = new URLSearchParams({ q, limit: String(PAGE_SIZE), offset: String(offset) });
+      if (topic) qs.set("topic", topic);
+      for (const [key, value] of Object.entries(filters)) {
+        if (value && String(value).trim()) qs.set(key, String(value).trim());
+      }
+      try {
+        const result = await request<WikiList>(`${api}/archive?${qs}`, { signal });
+        if (!signal.aborted) setList(result);
+      } catch {
+        if (!signal.aborted) setError("목록을 불러오지 못했습니다.");
+      } finally {
+        if (!signal.aborted) setLoading(false);
+      }
+    }, 250);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [api, docId, q, topic, filters, offset, invalidDates, version]);
+
+  useEffect(() => {
+    setDoc(null);
+    setNote("");
+  }, [api, docId]);
+
+  useEffect(() => {
+    if (!docId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setError(null);
+    request<WikiDoc>(`${api}/archive/${encodeURIComponent(docId)}`, { signal }).then((d) => {
+      if (!signal.aborted) setDoc(d);
+    }).catch((e) => {
+      if (!signal.aborted) setError(e instanceof ApiError && e.status === 404
+        ? "이 문서를 찾을 수 없습니다." : "문서를 불러오지 못했습니다.");
+    });
+    return () => controller.abort();
   }, [api, docId, version]);
 
   // local folder: show the saved folder; sync by itself when the archive changes and permission is still granted
@@ -112,6 +140,12 @@ export function Wiki({ api, docId, version, onNavigate, say }: Props) {
 
   const tools = (
     <div className="wiki-tools">
+      <button type="button" className="btn btn--small btn--primary" aria-haspopup="dialog" onClick={() => setCreating(true)}>새 에피소드</button>
+      {creating && <EpisodeDialog api={api} topic={topic} onClose={() => setCreating(false)} onSaved={(id) => {
+        setCreating(false);
+        say("에피소드를 보관했습니다.");
+        onNavigate(hrefFor({ wiki: id }));
+      }} />}
       {folderSupported() ? (
         <>
           <button type="button" className="btn btn--small" disabled={syncing} aria-busy={syncing} onClick={() => void runSync(false)}>
@@ -137,8 +171,7 @@ export function Wiki({ api, docId, version, onNavigate, say }: Props) {
           <h2 id="main-h" tabIndex={-1}>{doc ? doc.title : "업무 위키 문서"}</h2>
           {doc && (
             <p className="conv-meta">
-              <span className="tag">{KIND[doc.kind] ?? doc.kind}</span>
-              <span>{doc.topic}</span>
+              <WikiMeta item={doc} />
               <time dateTime={doc.ts}>{kstFull(doc.ts)}</time>
               <span className="tag tag--lock">보관됨 · 수정 불가</span>
             </p>
@@ -190,20 +223,22 @@ export function Wiki({ api, docId, version, onNavigate, say }: Props) {
       <div className="messages">
         <div className="wiki-search">
           <label htmlFor="wiki-q" className="sr-only">업무 위키 검색</label>
-          <input id="wiki-q" type="search" placeholder="검색 (예: 회의실, 휴가, 사용자1)" value={q} onChange={(e) => setQ(e.target.value)} />
+          <input id="wiki-q" type="search" placeholder="검색 (예: 회의실, 휴가, 사용자1)" value={q} onChange={(e) => { setQ(e.target.value); setOffset(0); }} />
           {list && list.topics.length > 0 && (
             <div className="quick" role="group" aria-label="주제">
-              <button type="button" className="chip" aria-pressed={!topic} onClick={() => setTopic("")}>전체</button>
+              <button type="button" className="chip" aria-pressed={!topic} onClick={() => { setTopic(""); setOffset(0); }}>전체</button>
               {list.topics.map((t) => (
-                <button key={t.topic} type="button" className="chip" aria-pressed={topic === t.topic} onClick={() => setTopic(topic === t.topic ? "" : t.topic)}>
+                <button key={t.topic} type="button" className="chip" aria-pressed={topic === t.topic} onClick={() => { setTopic(topic === t.topic ? "" : t.topic); setOffset(0); }}>
                   {t.topic} <span className="muted">{t.count}</span>
                 </button>
               ))}
             </div>
           )}
+          <WikiFilters filters={filters} onChange={(next) => { setFilters(next); setOffset(0); }} />
         </div>
-        {error ? <p className="error" role="alert">{error}</p> : list === null ? <p className="muted" role="status">불러오는 중…</p> :
-          list.items.length === 0 ? <p className="muted">{q || topic ? "맞는 문서가 없습니다." : "아직 보관된 업무가 없습니다. 에이전트에게 업무를 맡기면 자동으로 보관됩니다."}</p> : (
+        {invalidDates ? <p className="error" role="alert">종료일은 시작일과 같거나 이후여야 합니다.</p> :
+          error ? <p className="error" role="alert">{error}</p> : loading || !list ? <p className="muted" role="status">불러오는 중…</p> :
+          list.items.length === 0 ? <p className="muted">{q || topic || Object.values(filters).some(Boolean) ? "맞는 문서가 없습니다." : "아직 보관된 업무가 없습니다. 에이전트에게 업무를 맡기면 자동으로 보관됩니다."}</p> : (
             <ul className="wiki-list">
               {list.items.map((d: WikiItem) => (
                 <li key={d.id}>
@@ -212,13 +247,22 @@ export function Wiki({ api, docId, version, onNavigate, say }: Props) {
                       <span className="room-name">{d.follows && <><IconFollowUp /><span className="sr-only">후속 메모: </span></>}{d.title}</span>
                       <time className="room-time" dateTime={d.ts} title={kstFull(d.ts)}>{kstShort(d.ts)}</time>
                     </span>
-                    <span className="wiki-meta"><span className="tag">{KIND[d.kind] ?? d.kind}</span> {d.topic}</span>
+                    <span className="wiki-meta"><WikiMeta item={d} /></span>
                     <span className="room-last">{d.snippet}</span>
                   </a>
                 </li>
               ))}
             </ul>
           )}
+        {!invalidDates && (offset > 0 || list?.has_more) && (
+          <nav className="wiki-pages" aria-label="검색 결과 페이지">
+            <button type="button" className="btn btn--small" disabled={loading || !offset}
+              onClick={() => setOffset(offset - PAGE_SIZE)}>이전 페이지</button>
+            <span role="status">{offset / PAGE_SIZE + 1}페이지</span>
+            <button type="button" className="btn btn--small" disabled={loading || !!error || !list?.has_more}
+              onClick={() => setOffset(offset + PAGE_SIZE)}>다음 페이지</button>
+          </nav>
+        )}
       </div>
     </section>
   );

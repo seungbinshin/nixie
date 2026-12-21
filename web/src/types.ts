@@ -63,7 +63,7 @@ export interface ChatMessage {
   ts: string;
   role: "owner" | "agent";
   text: string;
-  data?: { reply_to?: number } | null;
+  data?: { reply_to?: number; archive_ids?: string[] } | null;
   temp?: boolean; // shown before the server stores it
 }
 
@@ -102,6 +102,8 @@ export interface WikiItem {
   id: string;
   ts: string;
   kind: string;
+  episode_type?: string | null;
+  source?: string | null;
   title: string;
   topic: string;
   tags: string[];
@@ -111,6 +113,7 @@ export interface WikiItem {
 
 export interface WikiList {
   items: WikiItem[];
+  has_more?: boolean;
   topics: { topic: string; count: number; last: string }[];
   integrity_ok: boolean;
 }
@@ -119,6 +122,8 @@ export interface WikiDoc {
   id: string;
   ts: string;
   kind: string;
+  episode_type?: string | null;
+  source?: string | null;
   title: string;
   topic: string;
   tags: string[];
