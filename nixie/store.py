@@ -37,14 +37,21 @@ CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, ts TEXT, kind TEX
   source TEXT, source_url TEXT, ref_type TEXT, ref_id TEXT, read_at TEXT, dedupe_key TEXT UNIQUE);
 CREATE TABLE IF NOT EXISTS changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, topic TEXT, ref TEXT);
 CREATE TABLE IF NOT EXISTS archive (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, ts TEXT, kind TEXT,
-  title TEXT, topic TEXT, tags TEXT, body TEXT, refs TEXT, follows TEXT, path TEXT, sha256 TEXT, prev_hash TEXT, hash TEXT);
+  title TEXT, topic TEXT, tags TEXT, body TEXT, refs TEXT, follows TEXT, path TEXT, sha256 TEXT, prev_hash TEXT, hash TEXT,
+  episode_type TEXT, source TEXT);
 CREATE TRIGGER IF NOT EXISTS archive_no_update BEFORE UPDATE ON archive BEGIN SELECT RAISE(ABORT, 'archive is read-only'); END;
 CREATE TRIGGER IF NOT EXISTS archive_no_delete BEFORE DELETE ON archive BEGIN SELECT RAISE(ABORT, 'archive is read-only'); END;
+CREATE INDEX IF NOT EXISTS archive_topic_seq ON archive (topic, seq);
+CREATE INDEX IF NOT EXISTS archive_kind_seq ON archive (kind, seq);
+CREATE INDEX IF NOT EXISTS archive_ts ON archive (ts);
 CREATE INDEX IF NOT EXISTS transcript_peer ON transcript (peer, id);
 """ + memory_store.SCHEMA
 
 # Columns added after the first release (ALTER TABLE on old disks).
-MIGRATIONS = {"approvals": {"decision": "TEXT", "decided_at": "TEXT", "result": "TEXT"}}
+MIGRATIONS = {
+    "approvals": {"decision": "TEXT", "decided_at": "TEXT", "result": "TEXT"},
+    "archive": {"episode_type": "TEXT", "source": "TEXT"},
+}
 
 # Topics of the change feed. The web UI reloads the matching panel.
 TOPIC_ROOM, TOPIC_CHAT, TOPIC_APPROVAL, TOPIC_NOTIFICATION, TOPIC_ARCHIVE = "room", "chat", "approval", "notification", "archive"
@@ -54,6 +61,20 @@ def _now() -> str:
     return now_iso()
 
 
+def _archive_hash(row: dict[str, Any] | sqlite3.Row) -> str:
+    """Hash the stored values, including the original JSON strings for tags and refs."""
+    if row["episode_type"] is None and row["source"] is None:
+        # Pre-episode archives used exactly these bytes. Never re-encode or backfill them.
+        data = "|".join([row["prev_hash"], row["id"], row["ts"], row["kind"], row["title"], row["topic"],
+                         row["tags"], row["body"], row["refs"], row["follows"] or "", row["sha256"]])
+    else:
+        fields = ("prev_hash", "id", "ts", "kind", "title", "topic", "tags", "body", "refs", "follows",
+                  "path", "sha256", "episode_type", "source")
+        payload = {"version": 2, **{key: row[key] for key in fields}}
+        data = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
 class Store:
     def __init__(self, path: str):
         if path != ":memory:":
@@ -61,14 +82,15 @@ class Store:
         self._db = sqlite3.connect(path, check_same_thread=False, timeout=10)
         self._db.row_factory = sqlite3.Row
         self._lock = threading.Lock()
-        with self._lock:
+        with self._lock, self._db:
             self._db.executescript(SCHEMA)
+            # Another process can open the same pre-upgrade database at startup.
+            self._db.execute("BEGIN IMMEDIATE")
             for table, cols in MIGRATIONS.items():
                 have = {r["name"] for r in self._db.execute(f"PRAGMA table_info({table})")}
                 for col, decl in cols.items():
                     if col not in have:
                         self._db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
-            self._db.commit()
 
     def _exec(self, sql: str, args: tuple = (), bump: tuple[str, str] | None = None) -> list[sqlite3.Row]:
         with self._lock:
@@ -331,29 +353,76 @@ class Store:
 
     # ---------------------------------------------------------------- work archive (append-only, hash chain)
     def add_archive(self, doc: dict[str, Any]) -> dict[str, Any]:
-        """Insert one archived document. Fields: id, ts, kind, title, topic, tags, body, refs, follows, path, sha256."""
-        with self._lock:
-            row = self._db.execute("SELECT hash FROM archive ORDER BY seq DESC LIMIT 1").fetchone()
-            prev = row["hash"] if row else "0" * 64
-            tags, refs = json.dumps(doc["tags"], ensure_ascii=False), json.dumps(doc["refs"])
-            h = hashlib.sha256("|".join([prev, doc["id"], doc["ts"], doc["kind"], doc["title"], doc["topic"], tags,
-                                         doc["body"], refs, doc.get("follows") or "", doc["sha256"]]).encode()).hexdigest()
+        """Append one immutable document and its optional episode metadata."""
+        row = {**doc, "tags": json.dumps(doc["tags"], ensure_ascii=False), "refs": json.dumps(doc["refs"]),
+               "follows": doc.get("follows"), "episode_type": doc.get("episode_type"), "source": doc.get("source")}
+        # SQLite would coerce numeric values to TEXT after computing the hash.
+        for field in ("episode_type", "source"):
+            if row[field] is not None and not isinstance(row[field], str):
+                raise ValueError(f"{field} must be text")
+        with self._lock, self._db:
+            # Take the database writer lock before reading the tip, even across Store instances.
+            self._db.execute("BEGIN IMMEDIATE")
+            tip = self._db.execute("SELECT hash FROM archive ORDER BY seq DESC LIMIT 1").fetchone()
+            row["prev_hash"] = tip["hash"] if tip else "0" * 64
+            row["hash"] = _archive_hash(row)
             cur = self._db.execute(
-                "INSERT INTO archive (id, ts, kind, title, topic, tags, body, refs, follows, path, sha256, prev_hash, hash) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (doc["id"], doc["ts"], doc["kind"], doc["title"], doc["topic"], tags, doc["body"], refs,
-                 doc.get("follows"), doc["path"], doc["sha256"], prev, h))
+                "INSERT INTO archive (id, ts, kind, title, topic, tags, body, refs, follows, path, sha256, "
+                "episode_type, source, prev_hash, hash) VALUES (:id, :ts, :kind, :title, :topic, :tags, :body, "
+                ":refs, :follows, :path, :sha256, :episode_type, :source, :prev_hash, :hash)", row)
             self._bump(TOPIC_ARCHIVE, doc["id"])
-            self._db.commit()
-            return {**doc, "seq": cur.lastrowid, "hash": h}
+            return {**doc, "seq": cur.lastrowid, "hash": row["hash"]}
 
     @staticmethod
     def _doc(r: sqlite3.Row) -> dict[str, Any]:
         return dict(r) | {"tags": json.loads(r["tags"] or "[]"), "refs": json.loads(r["refs"] or "[]")}
 
-    def archive_docs(self, limit: int = 2000) -> list[dict[str, Any]]:
-        """Newest first."""
+    def iter_archive(self, *, topic: str | None = None, kind: str | None = None,
+                     since: str | None = None, until: str | None = None) -> Iterator[dict[str, Any]]:
+        """Newest first, bounded pages. UTC millisecond timestamps use [since, until)."""
+        page_size = 64
+        clauses, args = [], {}
+        for key, clause, value in (("topic", "topic=:topic", topic), ("kind", "kind=:kind", kind),
+                                   ("since", "ts>=:since", since), ("until", "ts<:until", until)):
+            if value is not None:
+                clauses.append(clause)
+                args[key] = value
+        table = "archive"
+        while True:
+            where = " WHERE " + " AND ".join(clauses) if clauses else ""
+            with self._lock:
+                rows = self._db.execute(f"SELECT * FROM {table}{where} ORDER BY seq DESC LIMIT {page_size}",
+                                        args).fetchall()
+            for row in rows:
+                yield self._doc(row)
+            if len(rows) < page_size:
+                return
+            if "before" not in args:
+                clauses.append("seq<:before")
+                # A date index can find the first page, but re-sorting the same time range for
+                # every subsequent page is quadratic. Continue directly from the rowid instead.
+                if topic is None and kind is None:
+                    table = "archive NOT INDEXED"
+            args["before"] = rows[-1]["seq"]
+
+    def archive_docs(self, limit: int | None = None) -> list[dict[str, Any]]:
+        """Full history for export, or at most limit documents, newest first."""
+        if limit is None:
+            return list(self.iter_archive())
         return [self._doc(r) for r in self._exec("SELECT * FROM archive ORDER BY seq DESC LIMIT ?", (limit,))]
+
+    def archive_topics(self) -> list[dict[str, Any]]:
+        rows = self._exec(
+            "SELECT a.topic, t.n AS count, a.ts AS last FROM archive a JOIN "
+            "(SELECT MAX(seq) AS latest, COUNT(*) AS n FROM archive GROUP BY topic) t "
+            "ON a.seq=t.latest ORDER BY a.ts DESC, a.seq DESC")
+        return [dict(r) for r in rows]
+
+    def archive_backlinks(self, doc_id: str) -> list[dict[str, Any]]:
+        rows = self._exec(
+            "SELECT id, title, kind FROM archive WHERE follows=? OR "
+            "EXISTS (SELECT 1 FROM json_each(archive.refs) WHERE value=?) ORDER BY seq DESC", (doc_id, doc_id))
+        return [dict(r) for r in rows]
 
     def archive_doc(self, doc_id: str) -> dict[str, Any] | None:
         rows = self._exec("SELECT * FROM archive WHERE id=?", (doc_id,))
@@ -365,12 +434,15 @@ class Store:
 
     def verify_archive(self) -> bool:
         prev = "0" * 64
-        for r in self._exec("SELECT * FROM archive ORDER BY seq"):
-            h = hashlib.sha256("|".join([prev, r["id"], r["ts"], r["kind"], r["title"], r["topic"], r["tags"], r["body"],
-                                         r["refs"], r["follows"] or "", r["sha256"]]).encode()).hexdigest()
-            if r["prev_hash"] != prev or r["hash"] != h:
-                return False
-            prev = h
+        with self._lock:
+            for r in self._db.execute("SELECT * FROM archive ORDER BY seq"):
+                try:
+                    digest = _archive_hash(r)
+                except TypeError:  # NULL in a legacy text field, or a BLOB in place of text.
+                    return False
+                if r["prev_hash"] != prev or r["hash"] != digest:
+                    return False
+                prev = digest
         return True
 
     # ---------------------------------------------------------------- change feed

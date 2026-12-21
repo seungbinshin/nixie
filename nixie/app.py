@@ -13,7 +13,7 @@ from __future__ import annotations
 import hmac
 import logging
 import os
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
@@ -164,6 +164,15 @@ class ProfileIn(BaseModel):
 
 class NoteIn(BaseModel):
     text: str
+
+
+class EpisodeIn(BaseModel, extra="forbid", str_strip_whitespace=True):
+    title: str = Field(min_length=1, max_length=120)
+    topic: str = Field(min_length=1, max_length=120)
+    body: str = Field(min_length=1, max_length=100_000)
+    tags: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(default_factory=list, max_length=30)
+    source: str = Field(default="owner", min_length=1, max_length=128)
+    episode_type: str = "observation"
 
 
 class IngestItem(BaseModel):
@@ -378,29 +387,46 @@ def create_app(agent: NixieAgent) -> FastAPI:
 
     # Work archive: read-only wiki. No endpoint changes or deletes a document.
     @app.get("/owner/archive", dependencies=[Depends(owner)])
-    async def archive_list(q: str = "", topic: str | None = None, limit: int = 50) -> dict[str, Any]:
-        return {"items": agent.archive.search(q, min(max(limit, 1), 200), topic), "topics": agent.archive.topics(),
+    def archive_list(q: str = "", topic: str | None = None, limit: int = 50, offset: int = 0,
+                     kind: str | None = None, episode_type: str | None = None, tag: str | None = None,
+                     source: str | None = None, since: str | None = None, until: str | None = None,
+                     diverse: bool = False) -> dict[str, Any]:
+        size = min(max(limit, 1), 200)
+        try:
+            items = agent.archive.search(q, size + 1, topic, kind=kind, episode_type=episode_type, tag=tag,
+                                         source=source, since=since, until=until, diverse=diverse, offset=offset)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"items": items[:size], "has_more": len(items) > size, "topics": agent.archive.topics(),
                 "integrity_ok": agent.store.verify_archive()}
 
+    @app.post("/owner/archive/episodes", dependencies=[Depends(owner)])
+    def archive_episode(body: EpisodeIn) -> dict[str, Any]:
+        """Append an owner-authored episode. IDs, timestamps, paths and hashes are server-assigned."""
+        try:
+            return agent.archive.add("episode", **body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
     @app.get("/owner/archive/export.zip", dependencies=[Depends(owner)])
-    async def archive_zip() -> Response:
+    def archive_zip() -> Response:
         return Response(agent.archive.zip_bytes(), media_type="application/zip",
                         headers={"Content-Disposition": 'attachment; filename="nixie-wiki.zip"'})
 
     @app.get("/owner/archive/bundle", dependencies=[Depends(owner)])
-    async def archive_bundle() -> dict[str, Any]:
+    def archive_bundle() -> dict[str, Any]:
         """All files of the local wiki folder (docs are read-only; index.md and topics/ are rebuilt)."""
         return agent.archive.bundle()
 
     @app.get("/owner/archive/{doc_id}", dependencies=[Depends(owner)])
-    async def archive_get(doc_id: str) -> dict[str, Any]:
+    def archive_get(doc_id: str) -> dict[str, Any]:
         d = agent.archive.get(doc_id)
         if not d:
             raise HTTPException(404, "no such document")
         return d
 
     @app.post("/owner/archive/{doc_id}/notes", dependencies=[Depends(owner)])
-    async def archive_note(doc_id: str, body: NoteIn) -> dict[str, Any]:
+    def archive_note(doc_id: str, body: NoteIn) -> dict[str, Any]:
         """Add a follow-up note as a NEW document. The original stays as it is."""
         try:
             return agent.archive.note(doc_id, body.text)
