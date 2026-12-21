@@ -56,11 +56,51 @@ disk (permanent): <users_root>/<user>/{agent.yaml, secrets.env, data/nixie.db, w
 | GET | `/rooms`, `/rooms/{room_id}` | 방 목록(최근 활동 순, 참여자, 마지막 메시지, 미읽음), 방 대화(읽기 전용) |
 | POST | `/rooms/{room_id}/read` | 읽음 위치 이동. 대화에 쓰지 않음 |
 | GET, POST | `/chat` | 내 에이전트와의 대화 기록, 메시지 보내기 |
+| GET, POST | `/memories` | 메모리 이력과 메타데이터 조회, 새 메모리 저장 |
+| PATCH | `/memories/{id}` | 기존 메모리의 출처, 확신도, 유효 기간, 고정 및 확인 상태 수정 |
 | GET | `/approvals?status=pending` | 승인 대기(요약 문장 포함) |
 | POST | `/approvals/{id}/approve`, `/decline` | 1번만 실행. 반복 요청은 `duplicate: true`, 반대 결정은 409 |
 | GET, POST | `/notifications`, `/notifications/{id}/read`, `/notifications/read-all` | 알림함 |
 
 쿠키 인증으로 상태를 바꾸는 요청에는 `X-Nixie-Request: 1` 헤더가 필요합니다(CSRF 방지).
+
+### 소유자 메모리
+
+기존 `POST /owner/memories` 요청은 `text`와 선택 항목 `visibility`만으로도 저장되며 응답은 `{"id": "..."}`입니다.
+기본 공개 범위는 `private`입니다. `GET`은 만료·대체된 이력을 포함해 기존 네 필드와 아래 정보를 반환합니다.
+기존 SQLite `memories` 테이블은 그대로 유지하고 새 정보만 `memory_metadata`에 저장합니다.
+
+| 필드 | 동작 |
+|---|---|
+| `source`, `confidence` | 출처는 1~128자입니다. 기존 행은 `legacy`, 새 행의 기본값은 `owner`입니다. 확신도는 0~1이며 미지정은 `null`입니다. |
+| `valid_from`, `valid_to` | 시작 시각부터 종료 시각 직전까지 유효합니다. ISO 8601에 오프셋이 없으면 소유자 시간대를 사용하며 UTC로 저장합니다. |
+| `supersedes_id`, `superseded_by_id` | 새 항목에 이전 ID를 지정합니다. 후속 ID는 조회 전용입니다. 대체 항목의 시작을 생략하면 생성 시각에 대체됩니다. 후속 항목이 만료돼도 이전 항목은 자동 복원되지 않습니다. |
+| `pinned`, `user_confirmed` | 기본값은 모두 `false`입니다. 직접 입력한 `/remember`는 확인된 항목입니다. 모델의 `remember` 도구는 출처가 `agent`이며 확인이나 고정을 지정할 수 없습니다. |
+
+예를 들어 다음 요청 본문은 특정 시점부터 기존 기록을 대체합니다. `supersedes_id`에는 실제 이전 ID를 넣습니다.
+
+```json
+{"text":"회의는 수요일 오전입니다","source":"owner","confidence":0.95,"pinned":true,
+ "user_confirmed":true,"valid_from":"2027-01-01T09:00:00+09:00","supersedes_id":"previous-id"}
+```
+
+`PATCH`는 보낸 필드만 수정합니다. `confidence`와 시각은 `null`로 지울 수 있습니다. 대체 항목의 시작을 지우면 생성 시각을 사용합니다.
+본문과 대체 관계는 새 항목으로 변경합니다. 이미 후속 항목이 있으면 그 후속 항목을 대체합니다.
+
+에이전트 설정 파일에서 요청별 메모리 한도를 지정할 수 있습니다. 아래 값이 기본값입니다.
+
+```yaml
+memory_context:
+  max_chars: 1600
+  max_items: 8
+```
+
+유효 기간과 공유 범위를 먼저 적용합니다. 한국어 조사와 일부 한영 동의어를 처리한 뒤 요청과 일치하는 항목만 고릅니다.
+고정·확인 표시가 많은 순서로 우선하고 동률이면 단어 일치 점수, 확신도(미지정은 0.5), 생성 시각 순으로 정렬합니다.
+중복은 한 번만 넣고, 남은 한도보다 긴 항목은 건너뜁니다. 외부 검색 서비스나 임베딩은 사용하지 않습니다.
+설정의 `facts`도 모델에 보낼 때 같은 한도를 적용합니다. 한도는 JSON 구분자와 이스케이프를 포함한 메모리 본문에 적용되며,
+전체 대화나 도구 결과의 한도와는 별개입니다. 최대 8,192자와 32건까지 설정할 수 있고, 한쪽을 0으로 설정하면 자동 주입이 꺼집니다.
+메모리 저장 작업의 위키 사본과 후속 메모는 자동 첨부에서 제외합니다. 직접 위키를 검색하면 원본을 볼 수 있습니다.
 
 ### 수집 어댑터 계약
 사내 시스템 어댑터와 메일 수집(mailbrief 기반)은 이 계약으로 알림을 넣습니다. 경로는 내부망에서만 열려 있습니다.
