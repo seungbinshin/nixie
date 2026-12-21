@@ -131,8 +131,38 @@ curl -X POST http://gateway:8080/u/user1/ingest/notifications \
 - **수정 불가:** 문서는 추가만 됩니다. SQLite 트리거가 수정·삭제를 막고, 해시 체인으로 무결성을 검사합니다. 사용자 디스크의 파일 사본(`<home>/archive/docs/<id>.md`)은 읽기 전용(0444)입니다. API에도 수정·삭제가 없습니다.
 - **발전하는 구조:** 문서마다 같은 주제의 이전 문서를 연결합니다. 내용을 보충하려면 "후속 메모"를 추가합니다. 후속 메모는 원문을 가리키는 새 문서이고, 원문은 바뀌지 않습니다. 주제별 목차와 역링크가 생깁니다.
 - **로컬 컴퓨터:** 웹 UI의 "로컬 폴더에 저장"(Edge/Chrome, File System Access API)이 PC 폴더에 Markdown 위키(`index.md`, `topics/`, `docs/`)를 씁니다. 새 문서가 보관되면 자동으로 동기화합니다(권한이 있을 때). PC에서 고친 보관 문서는 다음 동기화 때 원본으로 되돌립니다. 다른 브라우저는 "ZIP 내려받기"를 사용합니다. Obsidian 같은 Markdown 도구로 열 수 있습니다.
-- **에이전트 검색:** 요청을 처리할 때 관련 보관 문서 3개를 자동으로 참고합니다. LLM 도구 `search_archive`, `read_archive`와 명령 `/wiki <검색어>`가 있습니다. 한국어 조사("휴가를" → "휴가")를 떼고 찾습니다.
-- **API:** `GET /owner/archive?q=&topic=`, `GET /owner/archive/{id}`, `POST /owner/archive/{id}/notes`, `GET /owner/archive/bundle`, `GET /owner/archive/export.zip`, 프로필 `GET/PUT /owner/profile`.
+- 에이전트는 관련 보관 문서를 최대 3개까지 자동으로 참고합니다. 메모리 저장 사본과 그 후속 메모는 자동 검색에서 제외합니다. 직접 검색하려면 `/wiki <검색어>`를 사용합니다.
+- 문서 조회는 `GET /owner/archive/{id}`, 후속 메모는 `POST /owner/archive/{id}/notes`를 사용합니다. 전체 파일은 `GET /owner/archive/bundle` 또는 `GET /owner/archive/export.zip`으로 받습니다.
+
+#### 에피소드 저장과 검색
+
+업무 위키에서 **새 에피소드**를 선택하거나 `POST /owner/archive/episodes`로 문서를 추가합니다. 제목, 주제, 내용은 필수입니다. 출처를 생략하면 `owner`, 유형을 생략하면 `observation`을 사용합니다.
+
+```json
+{
+  "title": "배포 점검 주기 변경",
+  "topic": "운영",
+  "body": "격주 목요일에 점검합니다.",
+  "episode_type": "decision",
+  "source": "운영 회의",
+  "tags": ["점검", "배포"]
+}
+```
+
+`GET /owner/archive`와 에이전트 도구 `search_archive`는 지정한 조건을 모두 만족하는 문서를 찾습니다.
+
+| 조건 | 동작 |
+|---|---|
+| `q` (도구는 `query`) | 한국어 조사를 제거하고 제목 3점, 주제·태그 2점, 본문 1점을 합산합니다. 동점이면 새 문서를 먼저 표시합니다. 빈 검색어도 허용합니다. |
+| `topic`, `kind` | 주제와 문서 종류가 각각 일치해야 합니다. 기본 종류는 `task`, `approval`, `meeting`, `note`, `episode`입니다. |
+| `episode_type` | 업무 `task`, 결정 `decision`, 결과 `outcome`, 후속 조치 `follow_up`, 관찰 `observation`, 사건 `incident`, 교훈 `lesson` 중 하나를 선택합니다. |
+| `tag`, `source` | 태그 하나와 출처를 각각 대소문자 구분 없이 전체 문자열로 비교합니다. |
+| `since`, `until` | 보관일을 `YYYY-MM-DD`로 지정하면 양쪽 날짜를 모두 포함합니다. 시각까지 지정하면 시작 시각을 포함하고 종료 시각은 제외합니다. 시간대가 없으면 한국 시간입니다. |
+| `diverse` | 첫 결과는 검색 순위를 따릅니다. 이후에는 이미 표시한 횟수가 적은 주제와 출처를 우선합니다. 기본값은 목록 API에서 `false`, 에이전트 자동 검색과 검색 도구에서 `true`입니다. |
+
+목록 API는 `offset`(기본 0)과 `limit`(기본 50, 최대 200)을 받습니다. 다음 페이지가 있으면 `has_more`가 참입니다. 검색은 전체 기록을 나눠 읽습니다. 기존 문서의 유형과 출처는 조회 시 문서 종류와 태그로 추정합니다. 원본과 기존 해시는 유지합니다. 새 문서는 유형과 출처도 무결성 검사에 포함합니다.
+
+`POST /owner/chat`의 `archive_ids`와 `GET /owner/chat`의 에이전트 메시지 `data.archive_ids`에는 해당 요청에 제공한 보관 문서 ID가 순서대로 한 번씩 들어갑니다. 자동 검색, `search_archive`, `read_archive`로 모델에 전달한 문서와 `/wiki` 명령으로 표시한 문서를 기록합니다. 각 문서가 답변의 어떤 문장을 뒷받침하는지는 판정하지 않습니다.
 
 ## 기존 기능
 | 기능 | 설명 |
