@@ -1,0 +1,16 @@
+.wiki-filters { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); padding: 0 12px; }
+.wiki-filters summary { cursor: pointer; padding: 8px 0; }
+.wiki-fields { display: grid; gap: 8px 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
+.wiki-fields label, .wiki-field { min-width: 0; display: grid; gap: 4px; }
+.wiki-fields :is(input, select), .wiki-field :is(input, textarea) {
+  width: 100%; min-width: 0; padding: 7px 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg);
+}
+.wiki-field textarea { resize: vertical; }
+.wiki-filter-actions, .wiki-pages { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin: 12px 0; }
+.wiki-filter-actions { justify-content: space-between; }
+.wiki-pages { justify-content: center; }
+.wiki .conv-head { max-height: 40dvh; overflow: auto; }
+.wiki .wiki-meta { flex-wrap: wrap; }
+.wiki .wiki-meta, .wiki .conv-head, .wiki .chip { overflow-wrap: anywhere; }
+.wiki .quick { max-height: 8rem; overflow: auto; padding: 4px; }
+.wiki .wiki-search, .wiki .wiki-list, .wiki .wiki-item { grid-template-columns: minmax(0, 1fr); }

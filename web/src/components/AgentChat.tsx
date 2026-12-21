@@ -4,6 +4,7 @@ import { kstFull, kstTime } from "../time";
 import type { ChatMessage, Profile } from "../types";
 import { IconReply } from "../icons";
 import { josa } from "../josa";
+import { hrefFor } from "../route";
 import { Hero } from "./Hero";
 import { Markdown } from "./Markdown";
 
@@ -45,6 +46,31 @@ function Body({ text, onNavigate }: { text: string; onNavigate(href: string): vo
     }
   }
   return <Markdown text={text} onNavigate={onNavigate} />;
+}
+
+function ArchiveEvidence({ ids, onNavigate }: { ids?: string[]; onNavigate(href: string): void }) {
+  if (!Array.isArray(ids)) return null;
+  const documents = [...new Set(ids.filter((id) => typeof id === "string").map((id) => id.trim()).filter(Boolean))];
+  if (!documents.length) return null;
+  return (
+    <details className="small muted md">
+      <summary>참고 문서 {documents.length}건</summary>
+      <ul>
+        {documents.map((id) => {
+          const href = hrefFor({ wiki: id });
+          return (
+            <li key={id}>
+              <a href={href} onClick={(e) => {
+                if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                e.preventDefault();
+                onNavigate(href);
+              }}>{id}</a>
+            </li>
+          );
+        })}
+      </ul>
+    </details>
+  );
 }
 
 /** Chat between the owner and the owner's own agent. Requests run concurrently: the input never waits. */
@@ -138,6 +164,7 @@ export function AgentChat({ owner, profile, messages, inflight, onSend, onCustom
                       <span className="sr-only">{mine ? "나: " : `${name}: `}</span>
                       {quote && <p className="reply-quote"><IconReply /> {quote.slice(0, 80)}</p>}
                       <Body text={m.text} onNavigate={onNavigate} />
+                      {!mine && <ArchiveEvidence ids={m.data?.archive_ids} onNavigate={onNavigate} />}
                     </div>
                     {(lastOfGroup || waiting) && (
                       <p className="msg-meta">
