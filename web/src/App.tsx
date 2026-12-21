@@ -11,6 +11,7 @@ import { Approvals, type DecisionState } from "./components/Approvals";
 import { Inbox } from "./components/Inbox";
 import { RoomList } from "./components/RoomList";
 import { RoomView } from "./components/RoomView";
+import { claimDesktopNotice } from "./notify";
 import { hrefFor, parseRoute, type Route } from "./route";
 import { openStream, type StreamState } from "./stream";
 import type { Approval, Change, ChatMessage, Me, Notice, Profile, RoomDetail, RoomSummary } from "./types";
@@ -541,11 +542,12 @@ export function App() {
   );
 }
 
-async function desktopNotify(items: Notice[]): Promise<void> {
+export async function desktopNotify(items: Notice[]): Promise<void> {
   if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
   if (document.visibilityState === "visible") return; // the page shows it already
   const reg = await navigator.serviceWorker?.getRegistration().catch(() => undefined);
   for (const n of items.slice(0, 3)) {
+    if (!(await claimDesktopNotice(n.id))) continue;
     const url = n.ref_type === "approval" && n.ref_id ? hrefFor({ approval: n.ref_id })
       : n.ref_type === "room" && n.ref_id ? hrefFor({ room: n.ref_id }) : hrefFor({ panel: "inbox" });
     const opts: NotificationOptions = { body: n.body, tag: `nixie-${n.id}`, icon: "/icons/icon-192.png", data: { url } };
