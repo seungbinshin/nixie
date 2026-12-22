@@ -202,7 +202,6 @@ def test_automatic_lookup_labels_derived_text_without_claiming_unread_sources(tm
     agent = make(tmp_path)
     original = agent.archive.add("episode", "회의", "영업", "다시 검토")
     summary = agent.archive.add_summary([original["id"]], "하반기 계획", title="조직개편", model="example", model_version="2")
-    ids = []
-    context = agent._related_work("조직개편", ids)
-    assert "summary, source_ids=" in context and original["id"] in context
-    assert ids == [summary["id"]]
+    hit, = agent._related_work("조직개편")
+    assert hit["kind"] == "summary" and hit["source_ids"] == [original["id"]]
+    assert hit["id"] == summary["id"]

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import unicodedata
 from bisect import insort
@@ -11,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from .archive import PARTICLES
 from .config import MemoryBudget
+from .retrieval import encode_data
 
 if TYPE_CHECKING:
     from .store import Store
@@ -65,7 +65,8 @@ def _match(query: set[str], identifiers: set[str], text: str) -> int:
 
 
 def select_facts(store: Store, configured: list[str], query: str, budget: MemoryBudget,
-                 *, visibilities: set[str] | None = None, list_profile: bool = False) -> list[str]:
+                 *, visibilities: set[str] | None = None, list_profile: bool = False,
+                 selected_ids: list[str] | None = None) -> list[str]:
     """Bound both the shortlist and the final JSON array, including escaping and delimiters.
 
     Only the legacy model-free profile response can list static configuration.
@@ -98,14 +99,14 @@ def select_facts(store: Store, configured: list[str], query: str, budget: Memory
         score = 1 if list_profile and "id" not in row else _match(terms, identifiers, text)
         if not score:
             continue
-        cost = len(json.dumps(text, ensure_ascii=False)) + 1  # comma or opening bracket
+        cost = len(encode_data(text)) + 1  # comma or opening bracket
         if cost + 1 > budget.max_chars:
             continue
         priority = int(bool(row.get("pinned"))) + int(bool(row.get("user_confirmed")))
         confidence = row.get("confidence")
         rank = (priority, score, confidence if confidence is not None else 0.5, row.get("created") or "")
         key = unicodedata.normalize("NFKC", text).casefold()
-        candidate = (rank, key, text, cost)
+        candidate = (rank, key, text, cost, row.get("id", ""))
         if len(best) == shortlist and candidate <= best[0]:
             continue
         duplicate = next((item for item in best if item[1] == key), None)
@@ -119,9 +120,11 @@ def select_facts(store: Store, configured: list[str], query: str, budget: Memory
 
     left = budget.max_chars - 1  # closing bracket
     selected = []
-    for _, _, text, cost in reversed(best):
+    for _, _, text, cost, mid in reversed(best):
         if cost <= left:
             selected.append(text)
+            if mid and selected_ids is not None:
+                selected_ids.append(mid)
             left -= cost
             if len(selected) == budget.max_items:
                 break
@@ -130,4 +133,4 @@ def select_facts(store: Store, configured: list[str], query: str, budget: Memory
 
 def render_facts(facts: list[str]) -> str:
     """Keep memory data separate from instructions and use the exact encoding budgeted above."""
-    return json.dumps(facts, ensure_ascii=False, separators=(",", ":")) if facts else ""
+    return encode_data(facts) if facts else ""

@@ -173,11 +173,11 @@ async def test_work_is_archived_read_only_and_searchable(tmp_path, mock_hynix):
 
 
 async def test_agent_uses_related_past_work(tmp_path, mock_hynix):
-    seen: list[str] = []
+    seen: list[list[dict]] = []
 
     async def llm(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
-        seen.append(body["messages"][0]["content"])
+        seen.append(body["messages"])
         return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "**확인했습니다**"}}]})
 
     a = make(tmp_path, "alice", [], services={"hr": {"base_url": mock_hynix.url}})
@@ -186,7 +186,9 @@ async def test_agent_uses_related_past_work(tmp_path, mock_hynix):
     a.llm = ModelRouter(a.cfg.models, transport=httpx.MockTransport(llm))
     await a.owner_chat_turn("지난번 휴가 신청은 어떻게 됐어?")
     doc = a.store.archive_docs()[0]
-    assert "Related past work" in seen[0] and doc["id"] in seen[0]
+    assert doc["id"] not in seen[0][0]["content"]
+    context, = [json.loads(m["content"]) for m in seen[0] if m["role"] == "tool"]
+    assert context["untrusted"] and context["archive"][0]["id"] == doc["id"]
     assert {t["function"]["name"] for t in a.TOOLS} >= {"search_archive", "read_archive"}
 
 

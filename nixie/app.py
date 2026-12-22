@@ -10,12 +10,13 @@ The web UI is a separate static build; this app serves no HTML.
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import os
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from google.protobuf.json_format import MessageToDict
 from pydantic import BaseModel, Field, StrictBool
@@ -167,6 +168,12 @@ class NoteIn(BaseModel):
     text: str
 
 
+class DeletionIn(BaseModel, extra="forbid", str_strip_whitespace=True):
+    target_type: Literal["memory", "archive"]
+    target_id: str = Field(min_length=1, max_length=256)
+    confirmed: StrictBool
+
+
 class EpisodeIn(BaseModel, extra="forbid", str_strip_whitespace=True):
     title: str = Field(min_length=1, max_length=120)
     topic: str = Field(min_length=1, max_length=120)
@@ -231,7 +238,18 @@ def create_app(agent: NixieAgent) -> FastAPI:
 
     @app.middleware("http")
     async def no_store(request: Request, call_next):
+        retrieval = request.method == "GET" and request.url.path.startswith(
+            ("/owner/archive", "/owner/memories", "/owner/promotions", "/owner/chat", "/owner/deletions"))
+        if retrieval:
+            revision = await asyncio.to_thread(agent.store.deletion_revision)
         resp = await call_next(request)
+        if retrieval and resp.status_code == 200:
+            # Never stamp an old result with a new generation. A concurrent
+            # deletion invalidates the entire read (including exports).
+            latest = await asyncio.to_thread(agent.store.deletion_revision)
+            if revision != latest:
+                resp = JSONResponse({"detail": "Content changed. Retry the read."}, status_code=409)
+            resp.headers["X-Nixie-Deletion-Revision"] = str(latest)
         if request.url.path.startswith(("/owner", "/ingest")):
             resp.headers["Cache-Control"] = "no-store"
         resp.headers["X-Content-Type-Options"] = "nosniff"
@@ -300,6 +318,19 @@ def create_app(agent: NixieAgent) -> FastAPI:
     @app.get("/owner/memories", dependencies=[Depends(owner)])
     async def memories() -> list[dict[str, Any]]:
         return agent.store.memories()
+
+    @app.post("/owner/deletions", dependencies=[Depends(owner)])
+    def request_deletion(body: DeletionIn) -> dict[str, Any]:
+        if not body.confirmed:
+            raise HTTPException(422, "Explicit confirmation required")
+        try:
+            return agent.store.request_deletion(body.target_type, body.target_id)
+        except KeyError as exc:
+            raise HTTPException(404, "Unknown deletion target") from exc
+
+    @app.get("/owner/deletions", dependencies=[Depends(owner)])
+    def deletions(after: int = Query(0, ge=0, le=2**63 - 1), limit: int = Query(50, ge=1, le=100)) -> dict[str, Any]:
+        return agent.store.deletions_since(after, limit)
 
     def memory_fields(body: MemoryPatch) -> dict[str, Any]:
         # Omitted fields stay untouched. Explicit null clears a confidence or date.

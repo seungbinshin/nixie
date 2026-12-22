@@ -19,7 +19,8 @@ class Capture:
 
     async def chat(self, messages, **kwargs):
         await asyncio.sleep(0)
-        self.prompts[messages[1]["content"]] = messages[0]["content"]
+        context = [m["content"] for m in messages if m["role"] == "tool"]
+        self.prompts[messages[1]["content"]] = context[0] if context else ""
         return {"content": "OK"}
 
 
@@ -45,8 +46,8 @@ async def test_owner_relevance_and_priority_are_per_request(agent):
     assert "회의는 오전" in meeting and "회의 자료는 미리 공유" in meeting
     assert all(t not in meeting for t in ("옛날", "미래", "보관", "디카페인", "한식"))
     assert "디카페인" in coffee and "회의는 오전" not in coffee
-    assert "Owner facts" not in movies and "한식" in lunch
-    assert "Owner facts" not in agent.system_prompt()
+    assert not movies and "한식" in lunch
+    assert "회의는 오전" not in agent.system_prompt("회의")
 
 
 async def test_replaced_memory_cannot_return_via_automatic_archive(agent):
@@ -85,7 +86,7 @@ async def test_peer_visibility_precedes_selection_even_with_private_successor(ag
     for scopes, expected in (([], "Atlas public"), (["profile.trusted"], "Atlas trusted")):
         peer.scopes = scopes
         await agent._dispatch(peer, "agent.ask", {"question": "Atlas?"})
-        assert json.loads(agent.llm.prompts["Atlas?"].splitlines()[-1]) == [expected]
+        assert json.loads(agent.llm.prompts["Atlas?"])["memories"] == [expected]
     agent.llm.enabled = False
     data = await agent._dispatch(peer, "agent.ask", {"question": "Atlas?"})
     assert "Atlas trusted" in data["answer"] and "legacy" not in data["answer"]

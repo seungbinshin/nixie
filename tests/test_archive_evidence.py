@@ -57,11 +57,15 @@ def test_owner_chat_records_context_and_successful_tools_in_order(agent):
     assert result["reply"] == "확인했습니다."
     assert result["archive_ids"] == [first, second, third]
     messages = agent.llm.messages["owner_chat", "alpha"]
-    assert first in messages[0]["content"] and second not in messages[0]["content"]
-    tools = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+    assert first not in messages[0]["content"] and second not in messages[0]["content"]
+    context, *responses = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+    assert [h["id"] for h in context["archive"]] == [first]
+    assert context["untrusted"] and all(r["untrusted"] for r in responses)
+    tools = [r["result"] for r in responses]
     assert [d["id"] for d in tools[0]] == [second]
     assert "error" in tools[2] and "error" in tools[5]
-    assert tools[3]["body"] == "상세 내용" and tools[6]["id"] not in result["archive_ids"]
+    assert tools[3]["body"] == "상세 내용" and "error" in tools[6]
+    assert not agent.store.memories()  # A mixed batch cannot turn a lookup into a write.
     owner, reply = client.get("/owner/chat").json()["messages"]
     assert reply["id"] == result["id"]
     assert reply["data"] == {"reply_to": owner["id"], "archive_ids": [first, second, third]}
@@ -106,7 +110,7 @@ async def test_failed_archive_lookup_preserves_reply(agent, monkeypatch):
     agent.llm.calls["alpha"] = [("search_archive", {"query": "beta"})]
     result = await agent.owner_chat_turn("alpha")
     assert result["reply"] == "확인했습니다." and not result["archive_ids"]
-    assert "error" in json.loads(agent.llm.messages["owner_chat", "alpha"][-1]["content"])
+    assert "error" in json.loads(agent.llm.messages["owner_chat", "alpha"][-1]["content"])["result"]
 
 
 async def test_agent_diversifies_automatic_and_tool_results_by_default(agent):
