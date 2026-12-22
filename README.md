@@ -52,12 +52,14 @@ disk (permanent): <users_root>/<user>/{agent.yaml, secrets.env, data/nixie.db, w
 | 메서드 | 경로 (`/u/<user>/owner` 기준) | 설명 |
 |---|---|---|
 | GET | `/auth/me` (게이트웨이) | 로그인 사용자, API 경로, 스트림 경로. 샌드박스를 깨우지 않음 |
-| GET | `/stream` | Server-Sent Events. `change`(topic: room, chat, approval, notification) |
+| GET | `/stream` | Server-Sent Events. `change`의 주제는 `room`, `chat`, `approval`, `notification`, `archive`, `deletion`입니다. |
 | GET | `/rooms`, `/rooms/{room_id}` | 방 목록(최근 활동 순, 참여자, 마지막 메시지, 미읽음), 방 대화(읽기 전용) |
 | POST | `/rooms/{room_id}/read` | 읽음 위치 이동. 대화에 쓰지 않음 |
 | GET, POST | `/chat` | 내 에이전트와의 대화 기록, 메시지 보내기 |
 | GET, POST | `/memories` | 메모리 이력과 메타데이터 조회, 새 메모리 저장 |
 | PATCH | `/memories/{id}` | 기존 메모리의 출처, 확신도, 유효 기간, 고정 및 확인 상태 수정 |
+| GET | `/archive`, `/archive/{id}` | 보관 문서 검색 및 상세 조회 |
+| GET, POST | `/deletions` | 삭제 전파 내역 조회 및 소유자 삭제 요청 |
 | GET | `/approvals?status=pending` | 승인 대기(요약 문장 포함) |
 | POST | `/approvals/{id}/approve`, `/decline` | 1번만 실행. 반복 요청은 `duplicate: true`, 반대 결정은 409 |
 | GET, POST | `/notifications`, `/notifications/{id}/read`, `/notifications/read-all` | 알림함 |
@@ -65,6 +67,8 @@ disk (permanent): <users_root>/<user>/{agent.yaml, secrets.env, data/nixie.db, w
 쿠키 인증으로 상태를 바꾸는 요청에는 `X-Nixie-Request: 1` 헤더가 필요합니다(CSRF 방지).
 
 ### 소유자 메모리
+
+공개 구현과 별도 운영 구현이 함께 지켜야 할 요청·응답 형식과 검색 순서는 [메모리 API와 Archive 검색 호환성 계약](docs/memory-archive-contract.md)에 정리했습니다.
 
 기존 `POST /owner/memories` 요청은 `text`와 선택 항목 `visibility`만으로도 저장되며 응답은 `{"id": "..."}`입니다.
 기본 공개 범위는 `private`입니다. `GET`은 만료·대체된 이력을 포함해 기존 네 필드와 아래 정보를 반환합니다.
@@ -300,10 +304,13 @@ curl -H "X-Admin-Token: $NIXIE_ADMIN_TOKEN" localhost:8080/admin/sandboxes      
 **주의:** 현재 YAML의 서비스 경로, CLI 이름, 포털 selector는 자리 표시자입니다. 실제 사내 시스템 값으로 바꿔야 합니다.
 
 ## 테스트
+
+`python -m pytest -q tests/test_memory_archive_eval.py`로 [합성 데이터](tests/fixtures/memory_archive.yaml)를 사용해 관련도, 유효 기간, 모순, 모름 응답, 삭제 전파와 프롬프트 인젝션을 검사합니다. 이 평가는 임시 사용자와 로컬 모델 대역을 사용합니다. [평가 기준과 재현 방법](docs/memory-archive-contract.md#평가-방법)을 참고하세요.
+
 ```bash
 pip install -e ".[test]"
-pytest -q        # 46건. Chromium/웹 빌드/nginx/nixie:latest 이미지가 없으면 해당 테스트는 skip
-(cd web && npm test)   # 웹 UI 단위 테스트 20건
+python -m pytest -q -rs   # Chromium, 웹 빌드, nginx 또는 nixie:latest 이미지가 없으면 해당 테스트는 건너뜁니다.
+(cd web && npm test)      # 웹 UI 단위 테스트
 ```
 
 ## 제한 사항
