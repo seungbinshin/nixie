@@ -25,10 +25,10 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from .store import Store
+from .store import SUMMARY_FIELDS, Store, validate_source_ids
 from .timeutil import KST, kst, now_iso, parse, utc_iso
 
-EPISODE_TYPES = ("task", "decision", "outcome", "follow_up", "observation", "incident", "lesson")
+EPISODE_TYPES = ("task", "decision", "outcome", "follow_up", "observation", "incident", "lesson", "summary")
 _DEFAULT_TYPES = {"task": "task", "approval": "decision", "meeting": "outcome", "note": "follow_up"}
 _TASK_TOOLS = ("do_task", "schedule_meeting", "ask_peer", "run_shell", "remember", "browse")
 
@@ -168,23 +168,63 @@ class WorkArchive:
     def add(self, kind: str, title: str, topic: str, body: str, tags: list[str] | None = None,
             follows: str | None = None, *, episode_type: str | None = None, source: str | None = None) -> dict[str, Any]:
         """Archive one document. It cannot be changed later."""
+        if kind == "summary" or episode_type == "summary":
+            raise ValueError("Summaries require source documents and generation metadata")
         if episode_type is not None and episode_type not in EPISODE_TYPES:
             raise ValueError("Unknown episode_type")
         if source is not None and not 1 <= len(source.strip()) <= 128:
             raise ValueError("Source must contain 1 to 128 characters")
+        return self._append(kind, title, topic, body, tags or [], follows, episode_type, source)
+
+    def originals(self, source_ids: list[str]) -> list[dict[str, Any]]:
+        """Load every input before running the model. Never silently omit a missing source."""
+        validate_source_ids(source_ids)
+        docs = []
+        for doc_id in source_ids:
+            doc = self.store.archive_doc(doc_id)
+            if not doc:
+                raise KeyError(doc_id)
+            if doc["kind"] == "summary":
+                raise ValueError("Select original documents, not other summaries")
+            docs.append(doc)
+        return docs
+
+    def add_summary(self, source_ids: list[str], body: str, *, model: str, model_version: str,
+                    title: str | None = None, topic: str | None = None) -> dict[str, Any]:
+        """Append a separate document. Explicit evidence is independent of same-topic links."""
+        docs = self.originals(source_ids)
+        if not body.strip():
+            raise ValueError("Empty summary")
+        first = docs[0]
+        title = (title or "").strip() or f"요약 · {first['title']}" + (f" 외 {len(docs)-1}건" if len(docs) > 1 else "")
+        topic = (topic or "").strip() or first["topic"]
+        # Keep the automatic retrieval exclusion for archived memory writes and their notes.
+        tags = ["remember"] if any("remember" in d["tags"] for d in docs) else []
+        metadata = {"source_ids": list(source_ids), "model": model, "model_version": model_version,
+                    "generator_version": "1"}
+        return self._append("summary", title, topic, body, tags, None, "summary", "archive",
+                            metadata, {d["id"]: d["title"] for d in docs})
+
+    def _append(self, kind: str, title: str, topic: str, body: str, tags: list[str], follows: str | None,
+                episode_type: str | None, source: str | None, metadata: dict[str, Any] | None = None,
+                source_titles: dict[str, str] | None = None) -> dict[str, Any]:
         ts = now_iso()
         doc_id = f"{kst(ts, '%Y%m%d-%H%M%S')}-{secrets.token_hex(8)}"
-        earlier = [d for d in self.store.archive_by_topic(topic, 4) if d["id"] != follows][:3]
+        titles = source_titles or {}
+        earlier = [d for d in self.store.archive_by_topic(topic, 4 + len(titles))
+                   if d["id"] != follows and d["id"] not in titles][:3]
         parent = self.store.archive_doc(follows) if follows else None
         refs = [d["id"] for d in earlier]
-        titles = {d["id"]: d["title"] for d in earlier}
+        titles.update({d["id"]: d["title"] for d in earlier})
         if parent:
             titles[parent["id"]] = parent["title"]
-        tags = sorted({kind, *(tags or [])})
+        tags = sorted({kind, *tags})
         doc = {"id": doc_id, "ts": ts, "kind": kind, "title": title.strip()[:120] or kind, "topic": topic,
                "tags": tags, "body": body.strip(), "refs": refs, "follows": follows, "path": f"docs/{doc_id}.md"}
         doc["episode_type"], doc["source"] = _metadata(
             {**doc, "episode_type": episode_type, "source": source.strip() if source else None})
+        if metadata:
+            doc.update(metadata)
         text = self.render(doc, titles)
         doc["sha256"] = hashlib.sha256(text.encode()).hexdigest()
         saved = self.store.add_archive(doc)
@@ -216,13 +256,18 @@ class WorkArchive:
         fm = {"id": doc["id"], "title": doc["title"], "kind": doc["kind"], "topic": doc["topic"],
               "date": kst(doc["ts"], "%Y-%m-%d %H:%M KST"), "created_utc": doc["ts"], "tags": doc["tags"],
               "follows": doc.get("follows"), "related": doc["refs"], "owner": self.owner, "read_only": True}
-        for field in ("episode_type", "source"):
+        for field in ("episode_type", "source", *SUMMARY_FIELDS):
             if doc.get(field) is not None:
                 fm[field] = doc[field]
         lines = ["---"] + [f"{k}: {json.dumps(v, ensure_ascii=False)}" for k, v in fm.items()] + ["---", "",
                                                                                                    f"# {doc['title']}", ""]
         lines.append(f"> {fm['date']} · {doc['topic']} · 보관 문서(수정 불가)")
         lines += ["", doc["body"], ""]
+        if doc.get("source_ids"):
+            lines.append("## 요약 근거")
+            for r in doc["source_ids"]:
+                lines.append(f"- [{titles.get(r, r)}]({r}.md)")
+            lines.append("")
         if doc.get("follows") or doc["refs"]:
             lines.append("## 관련 문서")
             if doc.get("follows"):
@@ -234,7 +279,7 @@ class WorkArchive:
 
     def file_text(self, doc: dict[str, Any]) -> str:
         titles = {}
-        for r in [*doc["refs"], *([doc["follows"]] if doc.get("follows") else [])]:
+        for r in [*doc["refs"], *doc.get("source_ids", []), *([doc["follows"]] if doc.get("follows") else [])]:
             d = self.store.archive_doc(r)
             if d:
                 titles[r] = d["title"]
@@ -300,6 +345,7 @@ class WorkArchive:
         snippet = re.sub(r"\s+", " ", body[max(0, pos - 40): pos + 160]).strip()
         return {"id": d["id"], "ts": d["ts"], "kind": d["kind"], "title": d["title"], "topic": d["topic"],
                 "episode_type": episode, "source": source,
+                **{k: d[k] for k in SUMMARY_FIELDS if k in d},
                 "tags": d["tags"], "follows": d.get("follows"), "snippet": snippet}
 
     def get(self, doc_id: str) -> dict[str, Any] | None:
@@ -309,6 +355,9 @@ class WorkArchive:
         episode, source = _metadata(d)
         backlinks = self.store.archive_backlinks(doc_id)
         refs = [{"id": r, "title": (self.store.archive_doc(r) or {}).get("title", r)} for r in d["refs"]]
+        if "source_ids" in d:
+            d["sources"] = [{"id": r, "title": (self.store.archive_doc(r) or {}).get("title", r)}
+                            for r in d["source_ids"]]
         follows = None
         if d.get("follows"):
             p = self.store.archive_doc(d["follows"])

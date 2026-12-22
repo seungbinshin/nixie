@@ -57,6 +57,7 @@ class ModelTier:
     api_key: str | None
     model: str
     extra: dict = field(default_factory=dict)  # e.g. {"reasoning_effort": "high"} for Kimi K3.1 Pro
+    model_version: str | None = None  # Deployment revision when the endpoint does not report one.
 
     @property
     def enabled(self) -> bool:
@@ -179,13 +180,14 @@ def load_config(path: str | Path) -> AgentConfig:
     for tname in ("fast", "pro"):
         t = mraw.get(tname)
         if t is None and tname == "fast":
-            tiers["fast"] = ModelTier("fast", llm.base_url, llm.api_key, llm.model)
+            tiers["fast"] = ModelTier("fast", llm.base_url, llm.api_key, llm.model,
+                                      model_version=str(llm_raw.get("model_version") or "") or None)
             continue
         if t is None:
             continue
         tiers[tname] = ModelTier(
             tname, _env(t.get("base_url")), _env(t.get("api_key")), _env(t.get("model")) or "",
-            dict(t.get("extra") or {}),
+            dict(t.get("extra") or {}), str(t.get("model_version") or "") or None,
         )
     models = ModelSettings(
         tiers=tiers,

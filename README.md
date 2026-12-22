@@ -154,8 +154,8 @@ curl -X POST http://gateway:8080/u/user1/ingest/notifications \
 | 조건 | 동작 |
 |---|---|
 | `q` (도구는 `query`) | 한국어 조사를 제거하고 제목 3점, 주제·태그 2점, 본문 1점을 합산합니다. 동점이면 새 문서를 먼저 표시합니다. 빈 검색어도 허용합니다. |
-| `topic`, `kind` | 주제와 문서 종류가 각각 일치해야 합니다. 기본 종류는 `task`, `approval`, `meeting`, `note`, `episode`입니다. |
-| `episode_type` | 업무 `task`, 결정 `decision`, 결과 `outcome`, 후속 조치 `follow_up`, 관찰 `observation`, 사건 `incident`, 교훈 `lesson` 중 하나를 선택합니다. |
+| `topic`, `kind` | 주제와 문서 종류가 각각 일치해야 합니다. 기본 종류는 `task`, `approval`, `meeting`, `note`, `episode`, `summary`입니다. |
+| `episode_type` | 업무 `task`, 결정 `decision`, 결과 `outcome`, 후속 조치 `follow_up`, 관찰 `observation`, 사건 `incident`, 교훈 `lesson`, 요약 `summary` 중 하나를 선택합니다. 요약 유형은 검색과 요약 생성에 사용합니다. |
 | `tag`, `source` | 태그 하나와 출처를 각각 대소문자 구분 없이 전체 문자열로 비교합니다. |
 | `since`, `until` | 보관일을 `YYYY-MM-DD`로 지정하면 양쪽 날짜를 모두 포함합니다. 시각까지 지정하면 시작 시각을 포함하고 종료 시각은 제외합니다. 시간대가 없으면 한국 시간입니다. |
 | `diverse` | 첫 결과는 검색 순위를 따릅니다. 이후에는 이미 표시한 횟수가 적은 주제와 출처를 우선합니다. 기본값은 목록 API에서 `false`, 에이전트 자동 검색과 검색 도구에서 `true`입니다. |
@@ -163,6 +163,29 @@ curl -X POST http://gateway:8080/u/user1/ingest/notifications \
 목록 API는 `offset`(기본 0)과 `limit`(기본 50, 최대 200)을 받습니다. 다음 페이지가 있으면 `has_more`가 참입니다. 검색은 전체 기록을 나눠 읽습니다. 기존 문서의 유형과 출처는 조회 시 문서 종류와 태그로 추정합니다. 원본과 기존 해시는 유지합니다. 새 문서는 유형과 출처도 무결성 검사에 포함합니다.
 
 `POST /owner/chat`의 `archive_ids`와 `GET /owner/chat`의 에이전트 메시지 `data.archive_ids`에는 해당 요청에 제공한 보관 문서 ID가 순서대로 한 번씩 들어갑니다. 자동 검색, `search_archive`, `read_archive`로 모델에 전달한 문서와 `/wiki` 명령으로 표시한 문서를 기록합니다. 각 문서가 답변의 어떤 문장을 뒷받침하는지는 판정하지 않습니다.
+
+#### 요약과 메모리 승격
+
+원문 상세 또는 위키 목록에서 원문 1~10건을 선택합니다. 요약을 다시 요약할 수 없습니다. **요약 생성 및 보관**을 선택하면 새 읽기 전용 문서가 생깁니다. 원문과 기존 문서 링크는 유지합니다. 요약 근거와 같은 주제의 관련 문서를 따로 표시합니다. 원문에서도 요약을 열 수 있습니다.
+
+- `POST /owner/archive/summaries`는 필수 `source_ids` 배열과 선택 항목 `title`, `topic`을 받습니다. 원문 ID, 실제 생성 모델, 모델 버전, 요약기 버전을 각각 `source_ids`, `model`, `model_version`, `generator_version`에 기록합니다. 상세 조회와 Markdown 내보내기에서도 원문을 열 수 있습니다.
+- 모델을 설정하면 선택한 원문의 제목과 본문만 모델에 전달합니다. 본문 예산 24,000자를 원문 수로 나눕니다. 긴 본문은 앞뒤를 발췌하고 요약에 표시합니다. 도구를 제공하지 않습니다. 생성 실패, 빈 응답, 중단된 응답은 보관하지 않습니다.
+- 모델 응답의 `model_version`을 우선합니다. 모델명이 설정과 같으면 배포 설정의 `models.fast.model_version`, `models.pro.model_version` 또는 기존 `llm.model_version`을 사용할 수 있습니다. 확인할 수 없는 버전은 `unreported`로 남깁니다. 모델 설정이 없으면 로컬 발췌 요약기 `nixie-extractive` 버전 1을 사용합니다.
+- 후보를 등록할 때 기억할 사실을 편집하고 확신도(0~1)를 입력합니다. 기존 사실을 대체하려면 대상 ID를 선택합니다. 확인 전에는 메모리에 추가되지 않습니다. 에이전트의 일반 `remember` 도구도 앞뒤 공백을 제외하고 등록된 후보와 같은 문구를 다시 저장할 수 없습니다.
+
+모든 조작에는 소유자 인증이 필요합니다.
+
+| 요청 | 결과 |
+|---|---|
+| `POST /owner/promotions` | `summary_id`, `text`, `confidence`와 선택 항목 `supersedes_id`를 받습니다. 원문 ID와 출처는 서버가 기록합니다. 상태는 `pending`입니다. |
+| `GET /owner/promotions` | `summary_id`, `status`로 후보와 결정 이력을 조회합니다. |
+| `POST /owner/promotions/{id}/confirm` | 본문에 `{"confirmed":true}`가 있어야 합니다. 대상과 근거를 다시 검사한 후 `confirmed`로 변경하고 비공개 메모리 한 건을 같은 트랜잭션에 저장합니다. |
+| `POST /owner/promotions/{id}/reject` | 대기 중인 후보를 `rejected`로 변경합니다. 기존 사실은 그대로 유지합니다. |
+| `POST /owner/promotions/{id}/undo` | `reverted`로 변경합니다. 승격한 메모리를 비활성화하고 대체 관계를 해제합니다. 이전 사실은 원래 유효기간에 따라 다시 사용합니다. |
+
+같은 결정을 재전송해도 메모리가 중복되지 않습니다. 이미 다른 사실이 대체한 메모리의 승격을 되돌리려 하면 HTTP 409를 반환합니다. 이후 변경을 보존하기 위해서입니다. 거부와 되돌리기 후에도 요약과 원문, 후보와 결정 이력은 남습니다.
+
+기존 데이터베이스를 열면 별도 표가 추가됩니다. 예전 문서의 해시와 Markdown은 바뀌지 않습니다. 새 요약은 근거와 생성 정보까지 검증합니다. 새 요약을 기록한 뒤에는 이 형식을 지원하는 버전으로 무결성을 검사하십시오. 배포할 때는 API를 먼저 갱신하십시오.
 
 ## 기존 기능
 | 기능 | 설명 |

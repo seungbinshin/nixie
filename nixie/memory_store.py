@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import uuid
 from datetime import datetime
 from typing import Any
 
@@ -17,13 +18,34 @@ CREATE TABLE IF NOT EXISTS memory_metadata (
   pinned INTEGER NOT NULL, user_confirmed INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS memories_created ON memories(created);
+CREATE TABLE IF NOT EXISTS memory_promotions (
+  id TEXT PRIMARY KEY, summary_id TEXT NOT NULL REFERENCES archive_summaries(doc_id),
+  source_ids TEXT NOT NULL,
+  text TEXT NOT NULL, confidence REAL NOT NULL CHECK (confidence BETWEEN 0 AND 1),
+  supersedes_id TEXT REFERENCES memories(id), memory_id TEXT UNIQUE REFERENCES memories(id),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','confirmed','rejected','reverted')),
+  created TEXT NOT NULL, decided_at TEXT, reverted_at TEXT,
+  CHECK ((status='pending') = (decided_at IS NULL)),
+  CHECK ((status IN ('confirmed','reverted')) = (memory_id IS NOT NULL)),
+  CHECK ((status='reverted') = (reverted_at IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS memory_promotions_summary ON memory_promotions(summary_id);
+CREATE INDEX IF NOT EXISTS memory_promotions_status ON memory_promotions(status);
+CREATE INDEX IF NOT EXISTS memory_promotions_text ON memory_promotions(text);
 """
 
+# Undone promotions are retained for the owner's decision history. No read,
+# metadata update or replacement can bring one back as an ordinary fact.
 SELECT = """
 SELECT m.id, m.text, m.visibility, m.created, COALESCE(d.source, 'legacy') AS source,
        d.confidence, d.valid_from, d.valid_to, d.supersedes_id, successor.memory_id AS superseded_by_id,
-       COALESCE(d.pinned, 0) AS pinned, COALESCE(d.user_confirmed, 0) AS user_confirmed
-FROM memories m LEFT JOIN memory_metadata d ON d.memory_id = m.id
+       COALESCE(d.pinned, 0) AS pinned, COALESCE(d.user_confirmed, 0) AS user_confirmed,
+       (SELECT p.summary_id FROM memory_promotions p WHERE p.memory_id=m.id) AS promotion_summary_id
+FROM (
+  SELECT rowid AS rowid, * FROM memories
+  WHERE NOT EXISTS (SELECT 1 FROM memory_promotions p WHERE p.memory_id = memories.id AND p.status = 'reverted')
+) m
+LEFT JOIN memory_metadata d ON d.memory_id = m.id
 LEFT JOIN memory_metadata successor ON successor.supersedes_id = m.id
 """
 
@@ -31,7 +53,10 @@ EDITABLE = ("source", "confidence", "valid_from", "valid_to", "pinned", "user_co
 
 
 def unpack(row: sqlite3.Row) -> dict[str, Any]:
-    return dict(row) | {"pinned": bool(row["pinned"]), "user_confirmed": bool(row["user_confirmed"])}
+    result = dict(row) | {"pinned": bool(row["pinned"]), "user_confirmed": bool(row["user_confirmed"])}
+    if result["promotion_summary_id"] is None:
+        del result["promotion_summary_id"]
+    return result
 
 
 def timestamp(value: str | datetime) -> str:
@@ -45,6 +70,19 @@ def timestamp(value: str | datetime) -> str:
         return utc_iso(dt, "microseconds")
     except (OverflowError, ValueError) as exc:
         raise ValueError("invalid memory timestamp") from exc
+
+
+def insert(db: sqlite3.Connection, text: str, visibility: str, *, created: str, source: str,
+           confidence: float | None, valid_from: str | datetime | None, valid_to: str | datetime | None,
+           supersedes_id: str | None, pinned: bool, user_confirmed: bool) -> str:
+    """Insert a fact and its metadata in the caller's transaction."""
+    if not isinstance(text, str) or not text.strip() or visibility not in ("private", "trusted", "public"):
+        raise ValueError("invalid memory text or visibility")
+    mid = uuid.uuid4().hex[:12]
+    db.execute("INSERT INTO memories (id, text, visibility, created) VALUES (?,?,?,?)", (mid, text, visibility, created))
+    save(db, mid, created=created, source=source, confidence=confidence, valid_from=valid_from, valid_to=valid_to,
+         supersedes_id=supersedes_id, pinned=pinned, user_confirmed=user_confirmed)
+    return mid
 
 
 def save(db: sqlite3.Connection, mid: str, *, created: str, source: str, confidence: float | None,
