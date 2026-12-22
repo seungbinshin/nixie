@@ -104,6 +104,10 @@ export interface WikiItem {
   kind: string;
   episode_type?: string | null;
   source?: string | null;
+  source_ids?: string[] | null;
+  model?: string | null;
+  model_version?: string | null;
+  generator_version?: string;
   title: string;
   topic: string;
   tags: string[];
@@ -124,6 +128,11 @@ export interface WikiDoc {
   kind: string;
   episode_type?: string | null;
   source?: string | null;
+  source_ids?: string[] | null;
+  sources?: { id: string; title: string }[];
+  model?: string | null;
+  model_version?: string | null;
+  generator_version?: string;
   title: string;
   topic: string;
   tags: string[];

@@ -1,0 +1,10 @@
+.summary-picker { display: grid; grid-template-columns: 40px minmax(0, 1fr); }
+.summary-picker label { display: grid; place-items: center; cursor: pointer; }
+.summary-picker input { width: 20px; height: 20px; accent-color: var(--accent); }
+.summary-picker input:checked { outline-offset: 2px; }
+.summary-picker label:has(:checked) + .wiki-item { border-color: var(--link); background: var(--accent-soft); }
+.summary-dialog form { grid-template-columns: minmax(0, 1fr); }
+.summary-dialog fieldset { min-width: 0; }
+.summary-docs { list-style: disc; padding-left: 1.25em; max-height: 25dvh; overflow: auto; }
+.summary-docs, .summary-evidence { overflow-wrap: anywhere; }
+.summary-evidence p { margin: 4px 0; }

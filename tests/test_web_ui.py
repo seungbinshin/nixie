@@ -367,3 +367,66 @@ def test_wiki_episode_filters_and_chat_evidence(stack, browser):
         assert not errors, errors
     finally:
         ctx.close()
+
+
+def test_wiki_summary_owner_review_undo_and_source_navigation(stack, browser):
+    gw, _ = stack
+    headers = sso("user4")
+    api = f"{gw}/u/user4/owner"
+    previous = post(api + "/memories", headers=headers, json={"text": "검토일 월요일", "user_confirmed": True}).json()["id"]
+    sources = [post(api + "/archive/episodes", headers=headers,
+                    json={"title": title, "topic": "운영", "body": "화요일로 변경"}).json()
+               for title in ("검토일 변경", "운영 회의록")]
+    ctx, page, errors = open_as(browser, gw, "user4", "/?wiki", viewport={"width": 390, "height": 844})
+    try:
+        def click(label):
+            page.get_by_role("button", name=label, exact=True).click()
+
+        click("요약할 문서 선택")
+        for source in sources:
+            page.get_by_label(source["title"] + " 요약 대상으로 선택").check()
+        click("선택 문서 요약 (2건)")
+        dialog = page.get_by_role("dialog", name="요약 문서 만들기")
+        dialog.get_by_label("요약 제목 (선택)").fill("운영 검토일 요약")
+        click("요약 생성 및 보관")
+        page.locator("#main-h", has_text="운영 검토일 요약").wait_for()
+        evidence = page.locator(".summary-evidence")
+        evidence.get_by_text("생성 모델 nixie-extractive", exact=False).wait_for()
+        assert evidence.get_by_role("link").count() == 2
+        assert all(d["id"] in evidence.inner_text() for d in sources)
+        panel = page.locator(".promotion-panel")
+        click("후보 작성")
+        panel.get_by_label("후보 내용").fill("검토일 화요일")
+        panel.get_by_label("확신도 (0~1)").fill("0.9")
+        panel.get_by_label("대체할 메모리").select_option(previous)
+        click("후보 등록")
+        panel.get_by_text("확인 대기", exact=True).wait_for()
+        click("승격 검토")
+        assert get(api + "/memories", headers=headers).json()[-1]["id"] == previous
+        click("승격 확인")
+        panel.get_by_text("승격 완료", exact=True).wait_for()
+        assert panel.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        # Reopen the exact summary from the promoted fact, including after a reload.
+        page.goto(gw + "/")
+        click("메모리")
+        page.get_by_role("dialog").get_by_text("검토일 화요일", exact=True).click()
+        page.get_by_role("link", name="요약 근거와 승격 내역 보기").click()
+        panel.get_by_text("승격 완료", exact=True).wait_for()
+        click("승격 되돌리기")
+        click("되돌리기 확인")
+        panel.get_by_text("되돌림", exact=True).wait_for()
+        row = get(api + "/memories", headers=headers).json()[-1]
+        assert row["id"] == previous and row["superseded_by_id"] is None
+        click("후보 작성")
+        panel.get_by_label("후보 내용").fill("검토일 미정")
+        panel.get_by_label("확신도 (0~1)").fill("0.4")
+        click("후보 등록")
+        click("거부")
+        click("거부 확인")
+        panel.get_by_text("거부됨", exact=True).wait_for()
+        evidence.get_by_role("link", name="검토일 변경", exact=True).click()
+        page.locator("#main-h", has_text="검토일 변경").wait_for()
+        page.locator(".wiki-links").get_by_role("link", name="운영 검토일 요약").wait_for()
+        assert not errors, errors
+    finally:
+        ctx.close()
