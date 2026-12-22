@@ -62,8 +62,8 @@ async def test_owner_fact_context_changes_only_on_confirmation_and_reverts(setup
     docs = agent.store.archive_docs()
     candidate = c.post(PATH, json=proposal | {"supersedes_id": old}).json()
     path = PATH + "/" + candidate["id"]
-    assert "정기점검 월요일" in agent.system_prompt("정기점검")
-    assert "정기점검 금요일" not in agent.system_prompt("정기점검")
+    assert "정기점검 월요일" in agent.owner_facts("정기점검")
+    assert "정기점검 금요일" not in agent.owner_facts("정기점검")
     assert "error" in await agent._run_tool("remember", {"text": proposal["text"]})
     assert agent.store.memories() == previous
     for _ in range(2):
@@ -75,8 +75,8 @@ async def test_owner_fact_context_changes_only_on_confirmation_and_reverts(setup
     assert fact["promotion_summary_id"] == proposal["summary_id"]
     assert fact["visibility"] == "private" and fact["user_confirmed"]
     assert fact["source"] == candidate["source"] and fact["confidence"] == 0.95
-    assert "정기점검 금요일" in agent.system_prompt("정기점검")
-    assert "정기점검 월요일" not in agent.system_prompt("정기점검")
+    assert "정기점검 금요일" in agent.owner_facts("정기점검")
+    assert "정기점검 월요일" not in agent.owner_facts("정기점검")
     assert c.post(path + "/reject").status_code == 409
     for _ in range(2):
         undone = c.post(path + "/undo").json()
@@ -85,8 +85,8 @@ async def test_owner_fact_context_changes_only_on_confirmation_and_reverts(setup
     assert c.post(path + "/confirm", json={"confirmed": True}).status_code == 409
     assert "error" in await agent._run_tool("remember", {"text": proposal["text"]})
     assert c.get("/owner/memories").json() == previous
-    assert "정기점검 월요일" in agent.system_prompt("정기점검")
-    assert "정기점검 금요일" not in agent.system_prompt("정기점검")
+    assert "정기점검 월요일" in agent.owner_facts("정기점검")
+    assert "정기점검 금요일" not in agent.owner_facts("정기점검")
     assert agent.store.archive_docs() == docs and agent.store.verify_archive()
 
 

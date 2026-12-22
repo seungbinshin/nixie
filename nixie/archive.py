@@ -166,7 +166,8 @@ class WorkArchive:
 
     # ------------------------------------------------------------------ write
     def add(self, kind: str, title: str, topic: str, body: str, tags: list[str] | None = None,
-            follows: str | None = None, *, episode_type: str | None = None, source: str | None = None) -> dict[str, Any]:
+            follows: str | None = None, *, episode_type: str | None = None, source: str | None = None,
+            inputs: tuple[tuple[str, str], ...] = ()) -> dict[str, Any]:
         """Archive one document. It cannot be changed later."""
         if kind == "summary" or episode_type == "summary":
             raise ValueError("Summaries require source documents and generation metadata")
@@ -174,7 +175,7 @@ class WorkArchive:
             raise ValueError("Unknown episode_type")
         if source is not None and not 1 <= len(source.strip()) <= 128:
             raise ValueError("Source must contain 1 to 128 characters")
-        return self._append(kind, title, topic, body, tags or [], follows, episode_type, source)
+        return self._append(kind, title, topic, body, tags or [], follows, episode_type, source, inputs=inputs)
 
     def originals(self, source_ids: list[str]) -> list[dict[str, Any]]:
         """Load every input before running the model. Never silently omit a missing source."""
@@ -207,7 +208,8 @@ class WorkArchive:
 
     def _append(self, kind: str, title: str, topic: str, body: str, tags: list[str], follows: str | None,
                 episode_type: str | None, source: str | None, metadata: dict[str, Any] | None = None,
-                source_titles: dict[str, str] | None = None) -> dict[str, Any]:
+                source_titles: dict[str, str] | None = None,
+                inputs: tuple[tuple[str, str], ...] = ()) -> dict[str, Any]:
         ts = now_iso()
         doc_id = f"{kst(ts, '%Y%m%d-%H%M%S')}-{secrets.token_hex(8)}"
         titles = source_titles or {}
@@ -227,7 +229,7 @@ class WorkArchive:
             doc.update(metadata)
         text = self.render(doc, titles)
         doc["sha256"] = hashlib.sha256(text.encode()).hexdigest()
-        saved = self.store.add_archive(doc)
+        saved = self.store.add_archive(doc, inputs=inputs)
         try:
             self.dir.mkdir(parents=True, exist_ok=True)
             f = self.dir / f"{doc_id}.md"
@@ -278,6 +280,10 @@ class WorkArchive:
         return "\n".join(lines)
 
     def file_text(self, doc: dict[str, Any]) -> str:
+        current = self.store.archive_doc(doc["id"])
+        if current is None:
+            raise KeyError(doc["id"])
+        doc = current
         titles = {}
         for r in [*doc["refs"], *doc.get("source_ids", []), *([doc["follows"]] if doc.get("follows") else [])]:
             d = self.store.archive_doc(r)
@@ -371,6 +377,8 @@ class WorkArchive:
     # ------------------------------------------------------------------ local wiki folder
     def bundle(self) -> dict[str, Any]:
         """All files of the local wiki: docs (read-only) + hubs (index.md, topics/*.md; rebuilt each time)."""
+        revision = self.store.deletion_revision()
+        seq = self.store.archive_sequence()
         docs = list(reversed(self.store.archive_docs()))  # oldest first
         titles = {d["id"]: d["title"] for d in docs}
         files = []
@@ -382,7 +390,7 @@ class WorkArchive:
         for d in docs:
             by_topic.setdefault(d["topic"], []).append(d)
         for topic, items in by_topic.items():
-            lines = [f"# {topic}", "", f"[← 업무 위키](../index.md)", ""]
+            lines = [f"# {topic}", "", "[← 업무 위키](../index.md)", ""]
             for d in items:
                 pre = "  - ↳ " if d.get("follows") else "- "
                 lines.append(f"{pre}{kst(d['ts'], '%Y-%m-%d %H:%M')} [{d['title']}](../{d['path']})")
@@ -398,8 +406,8 @@ class WorkArchive:
         for d in list(reversed(docs))[:30]:
             idx.append(f"- {kst(d['ts'], '%Y-%m-%d %H:%M')} [{d['title']}]({d['path']}) · {d['topic']}")
         files.append(self._hub("index.md", "\n".join(idx) + "\n"))
-        seq = max([0, *[int(d["seq"]) for d in docs]])
-        return {"seq": seq, "count": len(docs), "files": files, "integrity_ok": self.store.verify_archive()}
+        return {"seq": seq, "deletion_revision": revision, "count": len(docs), "files": files,
+                "integrity_ok": self.store.verify_archive()}
 
     @staticmethod
     def _hub(path: str, text: str) -> dict[str, Any]:

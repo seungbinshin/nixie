@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 from typing import Any
 
 from .archive import WorkArchive
 from .models import ModelRouter
+from .retrieval import ContentChanged, encode_data
 
 SOURCE_BUDGET = 24_000
 OUTPUT_LIMIT = 6_000
@@ -55,9 +55,10 @@ async def summarize(archive: WorkArchive, router: ModelRouter, source_ids: list[
         budget = SOURCE_BUDGET // len(originals)
         data = [{"title": d["title"], "body": _excerpt(d["body"], budget)} for d in originals]
         messages = [{"role": "system", "content": _INSTRUCTIONS},
-                    {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
+                    {"role": "user", "content": encode_data(data)}]
         try:
-            result = await router.chat_with_provenance(messages, kind="archive_summary")
+            result = await router.chat_with_provenance(
+                messages, kind="archive_summary", is_current=lambda: archive.store.inputs_visible(source_ids, []))
             body = result.message.get("content")
             model, version = result.model, result.model_version
             if (result.finish_reason not in (None, "stop") or not isinstance(body, str)
@@ -65,6 +66,8 @@ async def summarize(archive: WorkArchive, router: ModelRouter, source_ids: list[
                     or result.message.get("tool_calls") or result.message.get("refusal")
                     or any(not isinstance(label, str) or not 1 <= len(label.strip()) <= 256 for label in (model, version))):
                 raise SummaryUnavailable
+        except ContentChanged as exc:
+            raise KeyError("Source no longer available") from exc
         except (RuntimeError, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
             # Never put endpoint details, raw responses or a failed attempt in the archive.
             raise SummaryUnavailable from exc

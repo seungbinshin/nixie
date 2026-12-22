@@ -44,6 +44,7 @@ SELECT m.id, m.text, m.visibility, m.created, COALESCE(d.source, 'legacy') AS so
 FROM (
   SELECT rowid AS rowid, * FROM memories
   WHERE NOT EXISTS (SELECT 1 FROM memory_promotions p WHERE p.memory_id = memories.id AND p.status = 'reverted')
+    AND NOT EXISTS (SELECT 1 FROM deletion_effects e WHERE e.kind='memory' AND e.item_id=memories.id)
 ) m
 LEFT JOIN memory_metadata d ON d.memory_id = m.id
 LEFT JOIN memory_metadata successor ON successor.supersedes_id = m.id
@@ -100,7 +101,14 @@ def save(db: sqlite3.Connection, mid: str, *, created: str, source: str, confide
     if supersedes_id is not None:
         if not isinstance(supersedes_id, str) or not supersedes_id.strip() or supersedes_id == mid:
             raise ValueError("invalid supersedes_id")
+        # An existing successor can still be edited after its predecessor
+        # has been withdrawn. New replacements must target visible memories.
         previous = db.execute(SELECT + " WHERE m.id = ?", (supersedes_id,)).fetchone()
+        if previous is None:
+            previous = db.execute(
+                "SELECT d.valid_from, s.memory_id AS superseded_by_id FROM memory_metadata s "
+                "LEFT JOIN memory_metadata d ON d.memory_id=s.supersedes_id WHERE s.memory_id=? AND s.supersedes_id=?",
+                (mid, supersedes_id)).fetchone()
         if previous is None or previous["superseded_by_id"] not in (None, mid):
             raise ValueError("predecessor is missing or already replaced")
         start = start or timestamp(created)

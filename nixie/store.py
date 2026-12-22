@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import uuid
@@ -19,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import memory_store
+from . import deletions, memory_store
 from . import promotions as promotion_store
 from .timeutil import now_iso, utc_iso
 
@@ -54,7 +55,7 @@ CREATE INDEX IF NOT EXISTS archive_topic_seq ON archive (topic, seq);
 CREATE INDEX IF NOT EXISTS archive_kind_seq ON archive (kind, seq);
 CREATE INDEX IF NOT EXISTS archive_ts ON archive (ts);
 CREATE INDEX IF NOT EXISTS transcript_peer ON transcript (peer, id);
-""" + memory_store.SCHEMA
+""" + memory_store.SCHEMA + deletions.SCHEMA
 
 # Columns added after the first release (ALTER TABLE on old disks).
 MIGRATIONS = {
@@ -72,7 +73,8 @@ def _now() -> str:
 
 _SUMMARY_JOIN = " LEFT JOIN archive_summaries ON archive_summaries.doc_id=archive.id"
 SUMMARY_FIELDS = ("source_ids", "model", "model_version", "generator_version")
-_ARCHIVE_SELECT = "SELECT archive.*, " + ", ".join(SUMMARY_FIELDS) + " FROM archive"
+_RAW_ARCHIVE = "SELECT archive.*, " + ", ".join(SUMMARY_FIELDS) + " FROM archive"
+_ARCHIVE_SELECT = "SELECT archive.*, " + ", ".join(SUMMARY_FIELDS) + " FROM visible_archive AS archive"
 
 
 def validate_source_ids(ids: list[str]) -> None:
@@ -137,6 +139,32 @@ class Store:
         """Add one entry to the change feed. Call with the lock held, in the same transaction as the write."""
         self._db.execute("INSERT INTO changes (ts, topic, ref) VALUES (?,?,?)", (_now(), topic, ref))
 
+    def request_deletion(self, target_type: str, target_id: str) -> dict[str, Any]:
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            receipt, created = deletions.request(self._db, target_type, target_id)
+            if created:
+                self._bump("deletion", str(receipt["revision"]))
+            return receipt
+
+    def deletion_revision(self) -> int:
+        with self._lock:
+            return deletions.revision(self._db)
+
+    def deletions_since(self, after: int = 0, limit: int = 50) -> dict[str, Any]:
+        with self._lock:
+            return deletions.since(self._db, after, limit)
+
+    def _hidden(self, kind: str, ids: set[str]) -> set[str]:
+        if not ids:
+            return set()
+        rows = self._exec("SELECT item_id FROM deletion_effects WHERE kind=? "
+                          "AND item_id IN (SELECT value FROM json_each(?))", (kind, json.dumps(list(ids))))
+        return {row[0] for row in rows}
+
+    def inputs_visible(self, archive_ids: list[str], memory_ids: list[str]) -> bool:
+        return not self._hidden("archive", set(archive_ids)) and not self._hidden("memory", set(memory_ids))
+
     # ---------------------------------------------------------------- memories
     def add_memory(self, text: str, visibility: str = "private", *, source: str = "owner",
                    confidence: float | None = None, valid_from: str | datetime | None = None,
@@ -148,6 +176,10 @@ class Store:
                 self._db.execute("BEGIN IMMEDIATE")
                 if self._db.execute("SELECT 1 FROM memory_promotions WHERE text=? LIMIT 1", (text.strip(),)).fetchone():
                     raise ValueError("Review this candidate in the wiki")
+                if self._db.execute(
+                        "SELECT 1 FROM deletion_effects e JOIN memories m ON m.id=e.item_id "
+                        "WHERE e.kind='memory' AND trim(m.text, ?)=? LIMIT 1", (" \t\n\r", text.strip())).fetchone():
+                    raise ValueError("Only the owner can save this memory again")
             return memory_store.insert(self._db, text, visibility, created=_now(), source=source, confidence=confidence,
                                        valid_from=valid_from, valid_to=valid_to, supersedes_id=supersedes_id,
                                        pinned=pinned, user_confirmed=user_confirmed)
@@ -352,7 +384,29 @@ class Store:
 
     def chat_history(self, limit: int = 200) -> list[dict[str, Any]]:
         rows = self._exec("SELECT * FROM (SELECT * FROM chat ORDER BY id DESC LIMIT ?) ORDER BY id", (limit,))
-        return [dict(r) | {"data": json.loads(r["data"]) if r["data"] else None} for r in rows]
+        messages = [dict(r) | {"data": json.loads(r["data"]) if r["data"] else None} for r in rows]
+        # Chat answers (including /wiki results) are cached projections. Never
+        # expose internal memory IDs in the public reply or rewrite the log.
+        sources = {}
+        for message in messages:
+            data = message["data"]
+            if message["role"] != "agent" or not isinstance(data, dict):
+                continue
+            saved = set(data.pop("saved_ids", []))
+            legacy = re.fullmatch(r"saved ([a-f0-9]{12}) \((?:private|trusted|public)\)", message["text"])
+            if legacy:
+                saved.add(legacy[1])
+            sources[message["id"]] = (set(data.get("archive_ids", [])), set(data.pop("memory_ids", [])) | saved,
+                                      saved, data.get("reply_to"))
+        docs = self._hidden("archive", {key for ids, *_ in sources.values() for key in ids})
+        facts = self._hidden("memory", {key for _, ids, *_ in sources.values() for key in ids})
+        hidden = set()
+        for mid, (archives, memories, saved, request_id) in sources.items():
+            if archives & docs or memories & facts:
+                hidden.add(mid)
+            if saved & facts:
+                hidden.add(request_id)
+        return [m for m in messages if m["id"] not in hidden]
 
     # ---------------------------------------------------------------- notifications
     def add_notification(self, kind: str, title: str, body: str = "", *, source: str = "nixie",
@@ -390,7 +444,7 @@ class Store:
                            bump=(TOPIC_NOTIFICATION, "*"))
 
     # ---------------------------------------------------------------- work archive (append-only, hash chain)
-    def add_archive(self, doc: dict[str, Any]) -> dict[str, Any]:
+    def add_archive(self, doc: dict[str, Any], *, inputs: tuple[tuple[str, str], ...] = ()) -> dict[str, Any]:
         """Append one immutable document and its optional episode metadata."""
         row = {**doc, "tags": json.dumps(doc["tags"], ensure_ascii=False), "refs": json.dumps(doc["refs"]),
                "follows": doc.get("follows"), "episode_type": doc.get("episode_type"), "source": doc.get("source")}
@@ -412,9 +466,16 @@ class Store:
         with self._lock, self._db:
             # Take the database writer lock before reading the tip, even across Store instances.
             self._db.execute("BEGIN IMMEDIATE")
+            if row["follows"] and not self._db.execute("SELECT 1 FROM visible_archive WHERE id=?",
+                                                       (row["follows"],)).fetchone():
+                raise KeyError(row["follows"])
+            for kind, key in inputs:
+                if self._db.execute("SELECT 1 FROM deletion_effects WHERE kind=? AND item_id=?",
+                                    (kind, key)).fetchone():
+                    raise KeyError(key)
             if ids:
                 found = self._db.execute(
-                    "SELECT COUNT(*) FROM archive WHERE kind!='summary' AND id IN (SELECT value FROM json_each(?))",
+                    "SELECT COUNT(*) FROM visible_archive WHERE kind!='summary' AND id IN (SELECT value FROM json_each(?))",
                     (row["source_ids"],)).fetchone()[0]
                 if found != len(ids):
                     raise ValueError("Summary sources must be existing original documents")
@@ -428,6 +489,8 @@ class Store:
             if ids:
                 self._db.execute("INSERT INTO archive_summaries (doc_id, source_ids, model, model_version, generator_version) "
                                  "VALUES (:id, :source_ids, :model, :model_version, :generator_version)", row)
+            self._db.executemany("INSERT INTO archive_inputs(kind, item_id, doc_id) VALUES (?,?,?)",
+                                 ((kind, key, doc["id"]) for kind, key in set(inputs)))
             self._bump(TOPIC_ARCHIVE, doc["id"])
             return {**doc, "seq": cur.lastrowid, "hash": row["hash"]}
 
@@ -440,6 +503,16 @@ class Store:
             for key in SUMMARY_FIELDS:
                 del doc[key]
         return doc
+
+    def _visible_docs(self, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+        docs = [self._doc(r) for r in rows]
+        # Keep the stored refs and hashes intact. Only the public projection
+        # drops links to suppressed documents, including in exported Markdown.
+        hidden = self._hidden("archive", {ref for d in docs for ref in d["refs"]})
+        if hidden:
+            for d in docs:
+                d["refs"] = [ref for ref in d["refs"] if ref not in hidden]
+        return docs
 
     def iter_archive(self, *, topic: str | None = None, kind: str | None = None,
                      since: str | None = None, until: str | None = None) -> Iterator[dict[str, Any]]:
@@ -457,8 +530,7 @@ class Store:
             with self._lock:
                 rows = self._db.execute(f"{table}{_SUMMARY_JOIN}{where} ORDER BY seq DESC LIMIT {page_size}",
                                         args).fetchall()
-            for row in rows:
-                yield self._doc(row)
+            yield from self._visible_docs(rows)
             if len(rows) < page_size:
                 return
             if "before" not in args:
@@ -473,35 +545,39 @@ class Store:
         """Full history for export, or at most limit documents, newest first."""
         if limit is None:
             return list(self.iter_archive())
-        return [self._doc(r) for r in self._exec(_ARCHIVE_SELECT + _SUMMARY_JOIN + " ORDER BY seq DESC LIMIT ?", (limit,))]
+        return self._visible_docs(self._exec(_ARCHIVE_SELECT + _SUMMARY_JOIN + " ORDER BY seq DESC LIMIT ?", (limit,)))
+
+    def archive_sequence(self) -> int:
+        return self._exec("SELECT COALESCE(MAX(seq), 0) FROM archive")[0][0]
 
     def archive_topics(self) -> list[dict[str, Any]]:
         rows = self._exec(
-            "SELECT a.topic, t.n AS count, a.ts AS last FROM archive a JOIN "
-            "(SELECT MAX(seq) AS latest, COUNT(*) AS n FROM archive GROUP BY topic) t "
+            "SELECT a.topic, t.n AS count, a.ts AS last FROM visible_archive a JOIN "
+            "(SELECT MAX(seq) AS latest, COUNT(*) AS n FROM visible_archive GROUP BY topic) t "
             "ON a.seq=t.latest ORDER BY a.ts DESC, a.seq DESC")
         return [dict(r) for r in rows]
 
     def archive_backlinks(self, doc_id: str) -> list[dict[str, Any]]:
         rows = self._exec(
-            "SELECT id, title, kind FROM archive" + _SUMMARY_JOIN + " WHERE follows=? OR "
+            "SELECT id, title, kind FROM visible_archive AS archive" + _SUMMARY_JOIN +
+            " WHERE EXISTS (SELECT 1 FROM visible_archive WHERE id=?) AND (follows=? OR "
             "EXISTS (SELECT 1 FROM json_each(archive.refs) WHERE value=?) OR "
-            "(source_ids IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(source_ids) WHERE value=?)) "
-            "ORDER BY seq DESC", (doc_id, doc_id, doc_id))
+            "(source_ids IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(source_ids) WHERE value=?))) "
+            "ORDER BY seq DESC", (doc_id, doc_id, doc_id, doc_id))
         return [dict(r) for r in rows]
 
     def archive_doc(self, doc_id: str) -> dict[str, Any] | None:
         rows = self._exec(_ARCHIVE_SELECT + _SUMMARY_JOIN + " WHERE id=?", (doc_id,))
-        return self._doc(rows[0]) if rows else None
+        return self._visible_docs(rows)[0] if rows else None
 
     def archive_by_topic(self, topic: str, limit: int = 3) -> list[dict[str, Any]]:
         rows = self._exec(_ARCHIVE_SELECT + _SUMMARY_JOIN + " WHERE topic=? ORDER BY seq DESC LIMIT ?", (topic, limit))
-        return [self._doc(r) for r in rows]
+        return self._visible_docs(rows)
 
     def verify_archive(self) -> bool:
         prev = "0" * 64
         with self._lock:
-            for r in self._db.execute(_ARCHIVE_SELECT + _SUMMARY_JOIN + " ORDER BY seq"):
+            for r in self._db.execute(_RAW_ARCHIVE + _SUMMARY_JOIN + " ORDER BY seq"):
                 try:
                     digest = _archive_hash(r)
                 except TypeError:  # NULL in a legacy text field, or a BLOB in place of text.

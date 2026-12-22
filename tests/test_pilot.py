@@ -6,7 +6,6 @@ import concurrent.futures
 import json
 import stat
 import threading
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -250,3 +249,18 @@ def test_sso_mode_refuses_token_and_cookie(tmp_path):
     assert c.get("/auth/me", headers=sso("alice")).json()["user"] == "alice"
     with pytest.raises(ValueError):
         GatewaySettings(auth_mode="sso")  # SSO without a proxy secret is refused at start
+
+
+def test_deletion_uses_owner_identity_csrf_and_per_user_generation(pilot):
+    api = f"{pilot.gw}/u/erin/owner"
+    mid = post(api + "/memories", headers=sso("erin"), json={"text": "sample"}).json()["id"]
+    body = {"target_type": "memory", "target_id": mid, "confirmed": True}
+    assert post(api + "/deletions", headers=sso("erin", csrf=False), json=body).status_code == 403
+    assert post(api + "/deletions", headers=sso("bob"), json=body).status_code == 403
+    assert get(api + "/deletions", headers=sso("bob")).status_code == 403
+    assert get(api + "/memories", headers=sso("erin")).json()[0]["id"] == mid
+    receipt = post(api + "/deletions", headers=sso("erin"), json=body).json()
+    assert receipt["revision"] == 1
+    response = get(api + "/memories", headers=sso("erin"))
+    assert response.json() == [] and response.headers["X-Nixie-Deletion-Revision"] == "1"
+    assert get(f"{pilot.gw}/u/bob/owner/deletions", headers=sso("bob")).json()["revision"] == 0

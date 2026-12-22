@@ -16,7 +16,11 @@ from typing import Any
 from . import memory_store
 from .timeutil import now_iso, parse
 
-_SELECT = "SELECT * FROM memory_promotions p"
+_SELECT = """
+SELECT * FROM memory_promotions p
+WHERE NOT EXISTS (SELECT 1 FROM deletion_effects e WHERE e.kind='archive' AND e.item_id=p.summary_id)
+  AND NOT EXISTS (SELECT 1 FROM deletion_effects e WHERE e.kind='memory' AND e.item_id=p.memory_id)
+"""
 _TRANSITIONS = {"confirm": ("pending", "confirmed"), "reject": ("pending", "rejected"), "undo": ("confirmed", "reverted")}
 
 
@@ -30,7 +34,7 @@ def _unpack(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _get(db: sqlite3.Connection, candidate_id: str) -> dict[str, Any]:
-    row = db.execute(_SELECT + " WHERE p.id=?", (candidate_id,)).fetchone()
+    row = db.execute(_SELECT + " AND p.id=?", (candidate_id,)).fetchone()
     if row is None:
         raise KeyError(candidate_id)
     return _unpack(row)
@@ -44,7 +48,7 @@ def candidates(db: sqlite3.Connection, summary_id: str | None, status: str | Non
         if value is not None:
             conditions.append(clause)
             args.append(value)
-    where = " WHERE " + " AND ".join(conditions) if conditions else ""
+    where = " AND " + " AND ".join(conditions) if conditions else ""
     return [_unpack(r) for r in db.execute(_SELECT + where + " ORDER BY p.rowid DESC", args)]
 
 
@@ -59,14 +63,14 @@ def _check_target(db: sqlite3.Connection, target: str | None, now: str) -> None:
 
 
 def _evidence(db: sqlite3.Connection, summary_id: str) -> list[str]:
-    summary = db.execute("SELECT a.kind, s.source_ids FROM archive a LEFT JOIN archive_summaries s ON s.doc_id=a.id "
+    summary = db.execute("SELECT a.kind, s.source_ids FROM visible_archive a LEFT JOIN archive_summaries s ON s.doc_id=a.id "
                          "WHERE a.id=?", (summary_id,)).fetchone()
     if summary is None:
         raise KeyError(summary_id)
     ids = json.loads(summary["source_ids"] or "[]")
     if summary["kind"] != "summary" or not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
         raise ValueError("promotion requires a summary with evidence")
-    originals = db.execute("SELECT COUNT(*) FROM archive WHERE kind!='summary' "
+    originals = db.execute("SELECT COUNT(*) FROM visible_archive WHERE kind!='summary' "
                            "AND id IN (SELECT value FROM json_each(?))", (summary["source_ids"],)).fetchone()[0]
     if originals != len(ids):
         raise PromotionConflict("summary evidence unavailable")
