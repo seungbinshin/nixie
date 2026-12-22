@@ -39,6 +39,7 @@ from .agent import ConflictError, NixieAgent
 from .profile import PROFILE_EXTENSION, ProfileError, load_profile, save_profile
 from .peer import PeerError
 from .policy import PolicyError
+from .summary_api import summary_routes
 from .timeutil import parse
 
 log = logging.getLogger("nixie")
@@ -386,6 +387,8 @@ def create_app(agent: NixieAgent) -> FastAPI:
         return {"marked": agent.store.mark_notification_read(nid)}
 
     # Work archive: read-only wiki. No endpoint changes or deletes a document.
+    app.include_router(summary_routes(agent), prefix="/owner", dependencies=[Depends(owner)])
+
     @app.get("/owner/archive", dependencies=[Depends(owner)])
     def archive_list(q: str = "", topic: str | None = None, limit: int = 50, offset: int = 0,
                      kind: str | None = None, episode_type: str | None = None, tag: str | None = None,

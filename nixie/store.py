@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import memory_store
+from . import promotions as promotion_store
 from .timeutil import now_iso, utc_iso
 
 SCHEMA = """
@@ -41,6 +42,14 @@ CREATE TABLE IF NOT EXISTS archive (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TE
   episode_type TEXT, source TEXT);
 CREATE TRIGGER IF NOT EXISTS archive_no_update BEFORE UPDATE ON archive BEGIN SELECT RAISE(ABORT, 'archive is read-only'); END;
 CREATE TRIGGER IF NOT EXISTS archive_no_delete BEFORE DELETE ON archive BEGIN SELECT RAISE(ABORT, 'archive is read-only'); END;
+CREATE TABLE IF NOT EXISTS archive_summaries (
+  doc_id TEXT PRIMARY KEY REFERENCES archive(id), source_ids TEXT NOT NULL, model TEXT NOT NULL,
+  model_version TEXT NOT NULL, generator_version TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS summary_no_update BEFORE UPDATE ON archive_summaries
+  BEGIN SELECT RAISE(ABORT, 'summary is read-only'); END;
+CREATE TRIGGER IF NOT EXISTS summary_no_delete BEFORE DELETE ON archive_summaries
+  BEGIN SELECT RAISE(ABORT, 'summary is read-only'); END;
 CREATE INDEX IF NOT EXISTS archive_topic_seq ON archive (topic, seq);
 CREATE INDEX IF NOT EXISTS archive_kind_seq ON archive (kind, seq);
 CREATE INDEX IF NOT EXISTS archive_ts ON archive (ts);
@@ -61,16 +70,30 @@ def _now() -> str:
     return now_iso()
 
 
+_SUMMARY_JOIN = " LEFT JOIN archive_summaries ON archive_summaries.doc_id=archive.id"
+SUMMARY_FIELDS = ("source_ids", "model", "model_version", "generator_version")
+_ARCHIVE_SELECT = "SELECT archive.*, " + ", ".join(SUMMARY_FIELDS) + " FROM archive"
+
+
+def validate_source_ids(ids: list[str]) -> None:
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= 10
+            or any(not isinstance(i, str) or not i.strip() for i in ids) or len(set(ids)) != len(ids)):
+        raise ValueError("Expected 1 to 10 distinct archive document IDs")
+
+
 def _archive_hash(row: dict[str, Any] | sqlite3.Row) -> str:
     """Hash the stored values, including the original JSON strings for tags and refs."""
-    if row["episode_type"] is None and row["source"] is None:
+    summary = row["source_ids"] is not None
+    if not summary and row["episode_type"] is None and row["source"] is None:
         # Pre-episode archives used exactly these bytes. Never re-encode or backfill them.
         data = "|".join([row["prev_hash"], row["id"], row["ts"], row["kind"], row["title"], row["topic"],
                          row["tags"], row["body"], row["refs"], row["follows"] or "", row["sha256"]])
     else:
         fields = ("prev_hash", "id", "ts", "kind", "title", "topic", "tags", "body", "refs", "follows",
                   "path", "sha256", "episode_type", "source")
-        payload = {"version": 2, **{key: row[key] for key in fields}}
+        if summary:
+            fields += SUMMARY_FIELDS
+        payload = {"version": 3 if summary else 2, **{key: row[key] for key in fields}}
         data = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(data.encode()).hexdigest()
 
@@ -119,16 +142,15 @@ class Store:
                    confidence: float | None = None, valid_from: str | datetime | None = None,
                    valid_to: str | datetime | None = None, supersedes_id: str | None = None,
                    pinned: bool = False, user_confirmed: bool = False) -> str:
-        if not isinstance(text, str) or not text.strip() or visibility not in ("private", "trusted", "public"):
-            raise ValueError("invalid memory text or visibility")
-        mid, created = uuid.uuid4().hex[:12], _now()
         with self._lock, self._db:
-            self._db.execute("INSERT INTO memories (id, text, visibility, created) VALUES (?,?,?,?)",
-                             (mid, text, visibility, created))
-            memory_store.save(self._db, mid, created=created, source=source, confidence=confidence,
-                              valid_from=valid_from, valid_to=valid_to, supersedes_id=supersedes_id,
-                              pinned=pinned, user_confirmed=user_confirmed)
-        return mid
+            if isinstance(source, str) and source.strip() == "agent" and not user_confirmed and isinstance(text, str):
+                # The ordinary remember tool must not bypass a pending or prior owner decision.
+                self._db.execute("BEGIN IMMEDIATE")
+                if self._db.execute("SELECT 1 FROM memory_promotions WHERE text=? LIMIT 1", (text.strip(),)).fetchone():
+                    raise ValueError("Review this candidate in the wiki")
+            return memory_store.insert(self._db, text, visibility, created=_now(), source=source, confidence=confidence,
+                                       valid_from=valid_from, valid_to=valid_to, supersedes_id=supersedes_id,
+                                       pinned=pinned, user_confirmed=user_confirmed)
 
     def memories(self) -> list[dict[str, Any]]:
         return [memory_store.unpack(r) for r in self._exec(memory_store.SELECT + " ORDER BY m.created, m.rowid")]
@@ -180,6 +202,22 @@ class Store:
         finally:
             with self._lock:
                 cursor.close()
+
+    # -------------------------------------------------------- owner-reviewed archive promotions
+    def propose_promotion(self, summary_id: str, text: str, *, confidence: float,
+                          supersedes_id: str | None = None) -> dict[str, Any]:
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            return promotion_store.propose(self._db, summary_id, text, confidence, supersedes_id)
+
+    def promotions(self, *, summary_id: str | None = None, status: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            return promotion_store.candidates(self._db, summary_id, status)
+
+    def decide_promotion(self, candidate_id: str, action: str) -> dict[str, Any]:
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            return promotion_store.decide(self._db, candidate_id, action)
 
     # ---------------------------------------------------------------- events (start/end in UTC)
     def add_event(self, title: str, start: datetime, end: datetime, with_peer: str | None) -> str:
@@ -360,9 +398,26 @@ class Store:
         for field in ("episode_type", "source"):
             if row[field] is not None and not isinstance(row[field], str):
                 raise ValueError(f"{field} must be text")
+        ids = doc.get("source_ids")
+        if doc["kind"] == "summary":
+            validate_source_ids(ids)
+            for name in ("model", "model_version", "generator_version"):
+                if not isinstance(row.get(name), str) or not row[name].strip() or len(row[name]) > 256:
+                    raise ValueError(f"Invalid {name}")
+            row["source_ids"] = json.dumps(ids)
+        elif any(doc.get(k) is not None for k in SUMMARY_FIELDS):
+            raise ValueError("Only summaries have generation metadata")
+        else:
+            row["source_ids"] = None
         with self._lock, self._db:
             # Take the database writer lock before reading the tip, even across Store instances.
             self._db.execute("BEGIN IMMEDIATE")
+            if ids:
+                found = self._db.execute(
+                    "SELECT COUNT(*) FROM archive WHERE kind!='summary' AND id IN (SELECT value FROM json_each(?))",
+                    (row["source_ids"],)).fetchone()[0]
+                if found != len(ids):
+                    raise ValueError("Summary sources must be existing original documents")
             tip = self._db.execute("SELECT hash FROM archive ORDER BY seq DESC LIMIT 1").fetchone()
             row["prev_hash"] = tip["hash"] if tip else "0" * 64
             row["hash"] = _archive_hash(row)
@@ -370,12 +425,21 @@ class Store:
                 "INSERT INTO archive (id, ts, kind, title, topic, tags, body, refs, follows, path, sha256, "
                 "episode_type, source, prev_hash, hash) VALUES (:id, :ts, :kind, :title, :topic, :tags, :body, "
                 ":refs, :follows, :path, :sha256, :episode_type, :source, :prev_hash, :hash)", row)
+            if ids:
+                self._db.execute("INSERT INTO archive_summaries (doc_id, source_ids, model, model_version, generator_version) "
+                                 "VALUES (:id, :source_ids, :model, :model_version, :generator_version)", row)
             self._bump(TOPIC_ARCHIVE, doc["id"])
             return {**doc, "seq": cur.lastrowid, "hash": row["hash"]}
 
     @staticmethod
     def _doc(r: sqlite3.Row) -> dict[str, Any]:
-        return dict(r) | {"tags": json.loads(r["tags"] or "[]"), "refs": json.loads(r["refs"] or "[]")}
+        doc = dict(r) | {"tags": json.loads(r["tags"] or "[]"), "refs": json.loads(r["refs"] or "[]")}
+        if doc["source_ids"] is not None:
+            doc["source_ids"] = json.loads(doc["source_ids"])
+        else:
+            for key in SUMMARY_FIELDS:
+                del doc[key]
+        return doc
 
     def iter_archive(self, *, topic: str | None = None, kind: str | None = None,
                      since: str | None = None, until: str | None = None) -> Iterator[dict[str, Any]]:
@@ -387,11 +451,11 @@ class Store:
             if value is not None:
                 clauses.append(clause)
                 args[key] = value
-        table = "archive"
+        table = _ARCHIVE_SELECT
         while True:
             where = " WHERE " + " AND ".join(clauses) if clauses else ""
             with self._lock:
-                rows = self._db.execute(f"SELECT * FROM {table}{where} ORDER BY seq DESC LIMIT {page_size}",
+                rows = self._db.execute(f"{table}{_SUMMARY_JOIN}{where} ORDER BY seq DESC LIMIT {page_size}",
                                         args).fetchall()
             for row in rows:
                 yield self._doc(row)
@@ -402,14 +466,14 @@ class Store:
                 # A date index can find the first page, but re-sorting the same time range for
                 # every subsequent page is quadratic. Continue directly from the rowid instead.
                 if topic is None and kind is None:
-                    table = "archive NOT INDEXED"
+                    table = _ARCHIVE_SELECT + " NOT INDEXED"
             args["before"] = rows[-1]["seq"]
 
     def archive_docs(self, limit: int | None = None) -> list[dict[str, Any]]:
         """Full history for export, or at most limit documents, newest first."""
         if limit is None:
             return list(self.iter_archive())
-        return [self._doc(r) for r in self._exec("SELECT * FROM archive ORDER BY seq DESC LIMIT ?", (limit,))]
+        return [self._doc(r) for r in self._exec(_ARCHIVE_SELECT + _SUMMARY_JOIN + " ORDER BY seq DESC LIMIT ?", (limit,))]
 
     def archive_topics(self) -> list[dict[str, Any]]:
         rows = self._exec(
@@ -420,22 +484,24 @@ class Store:
 
     def archive_backlinks(self, doc_id: str) -> list[dict[str, Any]]:
         rows = self._exec(
-            "SELECT id, title, kind FROM archive WHERE follows=? OR "
-            "EXISTS (SELECT 1 FROM json_each(archive.refs) WHERE value=?) ORDER BY seq DESC", (doc_id, doc_id))
+            "SELECT id, title, kind FROM archive" + _SUMMARY_JOIN + " WHERE follows=? OR "
+            "EXISTS (SELECT 1 FROM json_each(archive.refs) WHERE value=?) OR "
+            "(source_ids IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(source_ids) WHERE value=?)) "
+            "ORDER BY seq DESC", (doc_id, doc_id, doc_id))
         return [dict(r) for r in rows]
 
     def archive_doc(self, doc_id: str) -> dict[str, Any] | None:
-        rows = self._exec("SELECT * FROM archive WHERE id=?", (doc_id,))
+        rows = self._exec(_ARCHIVE_SELECT + _SUMMARY_JOIN + " WHERE id=?", (doc_id,))
         return self._doc(rows[0]) if rows else None
 
     def archive_by_topic(self, topic: str, limit: int = 3) -> list[dict[str, Any]]:
-        rows = self._exec("SELECT * FROM archive WHERE topic=? ORDER BY seq DESC LIMIT ?", (topic, limit))
+        rows = self._exec(_ARCHIVE_SELECT + _SUMMARY_JOIN + " WHERE topic=? ORDER BY seq DESC LIMIT ?", (topic, limit))
         return [self._doc(r) for r in rows]
 
     def verify_archive(self) -> bool:
         prev = "0" * 64
         with self._lock:
-            for r in self._db.execute("SELECT * FROM archive ORDER BY seq"):
+            for r in self._db.execute(_ARCHIVE_SELECT + _SUMMARY_JOIN + " ORDER BY seq"):
                 try:
                     digest = _archive_hash(r)
                 except TypeError:  # NULL in a legacy text field, or a BLOB in place of text.

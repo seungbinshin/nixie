@@ -21,7 +21,7 @@ from typing import Any
 import httpx
 
 from .config import ModelSettings
-from .llm import LLM
+from .llm import LLM, Completion
 
 log = logging.getLogger("nixie.models")
 
@@ -65,16 +65,21 @@ class ModelRouter:
 
     async def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, *,
                    kind: str = "chat", step: int = 0, hint: str | None = None) -> dict[str, Any]:
+        return (await self.chat_with_provenance(messages, tools, kind=kind, step=step, hint=hint)).message
+
+    async def chat_with_provenance(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+                                   *, kind: str = "chat", step: int = 0, hint: str | None = None) -> Completion:
+        """Keep the responding model on this request, including after escalation."""
         tier: str | None = self.pick(messages, kind=kind, step=step, hint=hint)
         last_err: Exception | None = None
         while tier:
             try:
-                msg = await self._clients[tier].chat(messages, tools)
-                for c in msg.get("tool_calls") or []:
+                result = await self._clients[tier].chat_with_provenance(messages, tools)
+                for c in result.message.get("tool_calls") or []:
                     json.loads(c["function"].get("arguments") or "{}")  # malformed -> escalate
                 self.usage[tier] += 1
                 self.last_tier = tier
-                return msg
+                return result
             except (httpx.HTTPError, KeyError, ValueError) as e:
                 last_err = e
                 nxt = self._stronger(tier)
