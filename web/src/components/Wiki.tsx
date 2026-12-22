@@ -7,6 +7,8 @@ import { Markdown } from "./Markdown";
 import type { WikiDoc, WikiItem, WikiList } from "../types";
 import { canWrite, chooseFolder, folderSupported, savedFolder, syncBundle, type Bundle, type SyncResult } from "../wikiSync";
 import { emptyFilters, EpisodeDialog, KIND, WikiFilters, WikiMeta } from "./WikiControls";
+import { SOURCE_LIMIT, SummaryDialog, SummaryEvidence, type SummarySource } from "./SummaryControls";
+import { PromotionPanel } from "./PromotionPanel";
 
 const PAGE_SIZE = 50;
 
@@ -26,6 +28,8 @@ export function Wiki({ api, docId, version, onNavigate, say }: Props) {
   const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
+  const [selection, setSelection] = useState<SummarySource[] | null>(null);
+  const [summarizing, setSummarizing] = useState(false);
   const invalidDates = !!(filters.since && filters.until && filters.since > filters.until);
   const [list, setList] = useState<WikiList | null>(null);
   const [doc, setDoc] = useState<WikiDoc | null>(null);
@@ -64,7 +68,10 @@ export function Wiki({ api, docId, version, onNavigate, say }: Props) {
   useEffect(() => {
     setDoc(null);
     setNote("");
+    setSummarizing(false);
   }, [api, docId]);
+
+  useEffect(() => { setSelection(null); }, [api]);
 
   useEffect(() => {
     if (!docId) return;
@@ -133,14 +140,35 @@ export function Wiki({ api, docId, version, onNavigate, say }: Props) {
   };
 
   const go = (id: string) => (e: React.MouseEvent<HTMLAnchorElement>) => {
-    if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
+    if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button !== 0) return;
     e.preventDefault();
     onNavigate(hrefFor({ wiki: id }));
   };
 
+  const sources = docId ? (doc && doc.id === docId && doc.kind !== "summary" ? [doc] : []) : selection;
+  const summaryDialog = summarizing && sources?.length ? (
+    <SummaryDialog api={api} sources={sources} onClose={() => setSummarizing(false)} onSaved={(id) => {
+      setSummarizing(false);
+      if (!docId) setSelection(null);
+      say("요약을 새 문서로 보관했습니다.");
+      onNavigate(hrefFor({ wiki: id }));
+    }} />
+  ) : null;
+
   const tools = (
     <div className="wiki-tools">
       <button type="button" className="btn btn--small btn--primary" aria-haspopup="dialog" onClick={() => setCreating(true)}>새 에피소드</button>
+      {selection ? <>
+        <button type="button" className="btn btn--small btn--primary" aria-haspopup="dialog"
+                disabled={!selection.length || !list?.integrity_ok} onClick={() => setSummarizing(true)}>
+          선택 문서 요약 ({selection.length}건)
+        </button>
+        <button type="button" className="btn btn--small btn--ghost" onClick={() => setSelection(null)}>선택 취소</button>
+        <p role="status" className="small muted">원문을 최대 {SOURCE_LIMIT}건까지 선택할 수 있습니다. 다른 페이지에서도 선택이 유지됩니다.</p>
+      </> : (
+        <button type="button" className="btn btn--small" disabled={!list?.integrity_ok}
+                onClick={() => setSelection([])}>요약할 문서 선택</button>
+      )}
       {creating && <EpisodeDialog api={api} topic={topic} onClose={() => setCreating(false)} onSaved={(id) => {
         setCreating(false);
         say("에피소드를 보관했습니다.");
@@ -174,6 +202,8 @@ export function Wiki({ api, docId, version, onNavigate, say }: Props) {
               <WikiMeta item={doc} />
               <time dateTime={doc.ts}>{kstFull(doc.ts)}</time>
               <span className="tag tag--lock">보관됨 · 수정 불가</span>
+              {doc.kind !== "summary" && <button type="button" className="btn btn--small" aria-haspopup="dialog"
+                onClick={() => setSummarizing(true)}>이 문서 요약</button>}
             </p>
           )}
         </header>
@@ -181,6 +211,10 @@ export function Wiki({ api, docId, version, onNavigate, say }: Props) {
           {error ? <p className="error" role="alert">{error}</p> : !doc ? <p className="muted" role="status">불러오는 중…</p> : (
             <>
               <Markdown text={doc.body} headingShift={1} onNavigate={onNavigate} />
+              {doc.kind === "summary" && <>
+                <SummaryEvidence doc={doc} go={go} />
+                <PromotionPanel key={doc.id} api={api} doc={doc} onNavigate={onNavigate} say={say} />
+              </>}
               {(doc.follows || doc.refs.length > 0) && (
                 <section aria-labelledby="refs-h" className="wiki-links">
                   <h3 id="refs-h">관련 문서</h3>
@@ -208,6 +242,7 @@ export function Wiki({ api, docId, version, onNavigate, say }: Props) {
             </div>
           </form>
         )}
+        {summaryDialog}
       </section>
     );
   }
@@ -240,8 +275,16 @@ export function Wiki({ api, docId, version, onNavigate, say }: Props) {
           error ? <p className="error" role="alert">{error}</p> : loading || !list ? <p className="muted" role="status">불러오는 중…</p> :
           list.items.length === 0 ? <p className="muted">{q || topic || Object.values(filters).some(Boolean) ? "맞는 문서가 없습니다." : "아직 보관된 업무가 없습니다. 에이전트에게 업무를 맡기면 자동으로 보관됩니다."}</p> : (
             <ul className="wiki-list">
-              {list.items.map((d: WikiItem) => (
-                <li key={d.id}>
+              {list.items.map((d: WikiItem) => {
+                const selectable = selection && d.kind !== "summary";
+                const checked = selection?.some((item) => item.id === d.id) ?? false;
+                return <li key={d.id} className={selectable ? "summary-picker" : undefined}>
+                  {selectable && <label>
+                    <input type="checkbox" aria-label={d.title + " 요약 대상으로 선택"} checked={checked}
+                           disabled={!checked && selection.length >= SOURCE_LIMIT}
+                           onChange={() => setSelection(checked ? selection.filter((item) => item.id !== d.id)
+                             : [...selection, { id: d.id, title: d.title }])} />
+                  </label>}
                   <a className="wiki-item" href={hrefFor({ wiki: d.id })} onClick={go(d.id)}>
                     <span className="room-row">
                       <span className="room-name">{d.follows && <><IconFollowUp /><span className="sr-only">후속 메모: </span></>}{d.title}</span>
@@ -250,8 +293,8 @@ export function Wiki({ api, docId, version, onNavigate, say }: Props) {
                     <span className="wiki-meta"><WikiMeta item={d} /></span>
                     <span className="room-last">{d.snippet}</span>
                   </a>
-                </li>
-              ))}
+                </li>;
+              })}
             </ul>
           )}
         {!invalidDates && (offset > 0 || list?.has_more) && (
@@ -264,6 +307,7 @@ export function Wiki({ api, docId, version, onNavigate, say }: Props) {
           </nav>
         )}
       </div>
+      {summaryDialog}
     </section>
   );
 }

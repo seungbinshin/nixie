@@ -4,7 +4,7 @@ import type { WikiItem } from "../types";
 import "./WikiControls.css";
 
 export const KIND: Record<string, string> = {
-  task: "작업", approval: "승인", meeting: "일정", note: "후속 메모", episode: "에피소드",
+  task: "작업", approval: "승인", meeting: "일정", note: "후속 메모", episode: "에피소드", summary: "요약",
 };
 const EPISODE: Record<string, string> = {
   task: "업무", decision: "결정", outcome: "결과", follow_up: "후속 조치",
@@ -16,7 +16,7 @@ const options = (labels: Record<string, string>) =>
 export function WikiMeta({ item }: { item: Pick<WikiItem, "kind" | "episode_type" | "topic" | "source" | "tags"> }) {
   return <>
     <span className="tag">{KIND[item.kind] ?? item.kind}</span>
-    {item.episode_type && <span className="tag">{EPISODE[item.episode_type] ?? item.episode_type}</span>}
+    {item.episode_type && item.episode_type !== "summary" && <span className="tag">{EPISODE[item.episode_type] ?? item.episode_type}</span>}
     <span>{item.topic}</span>
     {item.source && <span>출처 {item.source}</span>}
     {[...new Set(item.tags)].map((tag) => <span key={tag}>#{tag}</span>)}
@@ -37,7 +37,7 @@ export function WikiFilters({ filters, onChange }: { filters: Filters; onChange(
     <summary>검색 조건{count > 0 && <span className="muted"> · {count}개 적용</span>}</summary>
     <div className="wiki-fields">
       <label>문서 종류<select {...field("kind")}><option value="">전체</option>{options(KIND)}</select></label>
-      <label>에피소드 유형<select {...field("episode_type")}><option value="">전체</option>{options(EPISODE)}</select></label>
+      <label>에피소드 유형<select {...field("episode_type")}><option value="">전체</option>{options(EPISODE)}<option value="summary">요약</option></select></label>
       <label>태그<input {...field("tag")} maxLength={64} placeholder="태그 하나" /></label>
       <label>출처<input {...field("source")} maxLength={128} /></label>
       <label>시작일 (KST)<input type="date" {...field("since")} max={filters.until} /></label>

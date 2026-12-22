@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiError, request } from "../api";
 import { kstFull } from "../time";
+import { hrefFor } from "../route";
 import "./Memories.css";
 
 interface Memory {
@@ -8,6 +9,7 @@ interface Memory {
   text: string;
   visibility: "private" | "trusted" | "public";
   source: string;
+  promotion_summary_id?: string;
   confidence: number | null;
   valid_from: string | null;
   valid_to: string | null;
@@ -145,6 +147,9 @@ function MemoryDialog({ url, onClose }: { url: string; onClose(): void }) {
     </div> : <form key={editor.kind} onSubmit={save} autoComplete="off">
       {current ? <div className="mem-text">
         <p>{current.text}</p><small>{visibility[current.visibility]}</small>
+        {current.promotion_summary_id && <p><a href={hrefFor({ wiki: current.promotion_summary_id })}>
+          요약 근거와 승격 내역 보기
+        </a></p>}
         {current.supersedes_id && <p className="help">이전 내용 · {related(current.supersedes_id)}</p>}
         {current.superseded_by_id && <p className="help">후속 내용 · {related(current.superseded_by_id)}</p>}
         {!current.superseded_by_id && <button type="button" className="linklike" disabled={saving}
