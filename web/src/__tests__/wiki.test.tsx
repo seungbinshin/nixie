@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Wiki } from "../components/Wiki";
+import { deletionNotice } from "../components/DeletionButton";
 
 const api = "/u/demo/owner";
 const item = {
@@ -29,6 +30,50 @@ afterEach(() => {
 });
 
 describe("work archive", () => {
+  it("keeps the document on a failed request and clears it on confirmed withdrawal", async () => {
+    const receipt = { revision: 5, target_type: "archive", target_id: item.id, affected: { archive: [item.id], memory: [] } };
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({
+      ...item, body: item.snippet, refs: [], backlinks: [], read_only: true,
+    })).mockResolvedValueOnce(Response.json({ detail: "retry" }, { status: 503 })).mockResolvedValueOnce(Response.json(receipt));
+    const p = { ...props(), docId: item.id, onDeleted: vi.fn() };
+    await act(async () => { render(<Wiki {...p} />); });
+    fireEvent.click(screen.getByText("문서 삭제 요청"));
+    const dialog = within(screen.getByRole("dialog", { name: "문서 삭제 요청" }));
+    expect(dialog.getByText(/후속 메모/)).toBeTruthy();
+    expect(dialog.getByText(/ZIP/)).toBeTruthy();
+    expect(dialog.getByText(/동기화/)).toBeTruthy();
+    await act(async () => { fireEvent.click(dialog.getByText("삭제 확인")); });
+    expect(dialog.getByRole("alert")).toBeTruthy();
+    expect(screen.getByText(item.snippet)).toBeTruthy();
+    expect(p.onDeleted).not.toHaveBeenCalled();
+    expect(p.onNavigate).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.click(dialog.getByText("삭제 확인")); });
+    expect(fetch).toHaveBeenCalledTimes(3);
+    const [path, init] = fetch.mock.calls[2];
+    expect([path, init?.method]).toEqual([api + "/deletions", "POST"]);
+    expect(JSON.parse(String(init?.body))).toEqual({ target_type: "archive", target_id: item.id, confirmed: true });
+    expect(p.onDeleted).toHaveBeenCalledWith(receipt);
+    expect(deletionNotice(receipt)).toBe("문서 1건을 조회와 검색에서 제외했습니다.");
+    expect(p.onNavigate).toHaveBeenCalledWith("/?wiki");
+    expect(screen.queryByText(item.title)).toBeNull();
+    expect(screen.queryByText(item.snippet)).toBeNull();
+  });
+
+  it("does not leave metadata or the note editor behind when a refreshed document is unavailable", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({
+      ...item, body: item.snippet, refs: [], backlinks: [], read_only: true,
+    })).mockResolvedValueOnce(Response.json({}, { status: 404 }));
+    const p = { ...props(), docId: item.id };
+    const view = render(<Wiki {...p} />);
+    await flushSearch();
+    expect(screen.getByText(item.title)).toBeTruthy();
+    await act(async () => { view.rerender(<Wiki {...p} version={1} />); });
+    expect(screen.getByRole("alert").textContent).toContain("찾을 수 없습니다");
+    expect(screen.queryByText(item.title)).toBeNull();
+    expect(screen.queryByLabelText(/후속 메모/)).toBeNull();
+    expect(screen.queryByText("이 문서 요약")).toBeNull();
+  });
+
   it("preserves plain search, combines filters and resets pagination on a criteria change", async () => {
     const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(list));
     const query = (index: number) => Object.fromEntries(new URL(String(fetch.mock.calls[index][0]), location.origin).searchParams);

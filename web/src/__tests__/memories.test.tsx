@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Memories } from "../components/Memories";
 
@@ -33,6 +33,51 @@ async function open() {
 }
 
 describe("owner memories", () => {
+  it("requires explicit confirmation and clears withdrawn items even when the reload fails", async () => {
+    const fetch = await open();
+    fireEvent.click(screen.getByText(item.text));
+    fireEvent.click(screen.getByText("메모리 삭제 요청"));
+    const confirm = () => within(screen.getByRole("dialog", { name: "메모리 삭제 요청" }));
+    expect(confirm().getByText(/감사 기록/)).toBeTruthy();
+    expect(confirm().getByText(item.text)).toBeTruthy();
+    fireEvent.click(confirm().getByText("취소"));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("메모리 정보")).toBeTruthy();
+    fireEvent.click(screen.getByText("메모리 삭제 요청"));
+    fetch.mockResolvedValueOnce(Response.json({ revision: 3, target_type: "memory", target_id: item.id,
+      affected: { memory: [item.id], archive: ["d1", "d2"] } })).mockRejectedValueOnce(new Error("offline"));
+    const button = confirm().getByText("삭제 확인");
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await screen.findByText("메모리를 불러오지 못했습니다.");
+    expect(fetch).toHaveBeenCalledTimes(3);
+    const [path, init] = fetch.mock.calls[1];
+    expect([path, init?.method]).toEqual(["/u/demo/owner/deletions", "POST"]);
+    expect(JSON.parse(String(init?.body))).toEqual({ target_type: "memory", target_id: item.id, confirmed: true });
+    expect(screen.queryByText(item.text)).toBeNull();
+    expect(screen.getByText(/메모리 1건.*문서 2건/)).toBeTruthy();
+  });
+
+  it("drops stale editor data on another tab's deletion and never makes a superseded memory look active", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json([item]))
+      .mockResolvedValueOnce(Response.json([{ ...item, id: "older", text: "이전 설정", valid_from: null,
+        valid_to: null, superseded_by_id: item.id }]));
+    Object.defineProperty(HTMLDialogElement.prototype, "showModal", {
+      configurable: true, value(this: HTMLDialogElement) { this.open = true; },
+    });
+    const { rerender } = render(<Memories api="/u/demo/owner" version={0} />);
+    fireEvent.click(screen.getByText("메모리"));
+    fireEvent.click(await screen.findByText(item.text));
+    fireEvent.click(screen.getByText("새 내용으로 대체"));
+    rerender(<Memories api="/u/demo/owner" version={1} />);
+    expect(screen.queryByDisplayValue(item.text)).toBeNull();
+    await screen.findByText(/후속 기록 삭제됨/);
+    expect(screen.queryByText(/유효 ·/)).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByText("이전 설정"));
+    expect(screen.queryByText(/abc/)).toBeNull();
+  });
+
   it("searches locally and patches only edited fields without losing timestamp precision", async () => {
     const fetch = await open();
     const search = screen.getByRole("searchbox");

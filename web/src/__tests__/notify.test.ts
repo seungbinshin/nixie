@@ -21,7 +21,7 @@ beforeEach(async () => {
   vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
   vi.stubGlobal("Notification", { permission: "granted" });
   const getRegistration = async () => ({ showNotification });
-  vi.stubGlobal("navigator", { serviceWorker: { getRegistration } });
+  vi.stubGlobal("navigator", { userAgent: navigator.userAgent, serviceWorker: { getRegistration } });
   tabA = await openTab();
   tabB = await openTab();
 });

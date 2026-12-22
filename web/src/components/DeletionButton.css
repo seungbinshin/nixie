@@ -1,0 +1,14 @@
+.btn.delete-request { color: var(--danger); }
+.btn.delete-confirm, .btn.delete-confirm:hover {
+  background: var(--danger); border-color: var(--danger); color: var(--danger-text);
+}
+.dialog-actions:has(.delete-request) { flex-wrap: wrap; }
+.dialog-actions .delete-request { margin-right: auto; }
+.settings.deletion { width: min(440px, calc(100vw - 32px)); padding: 20px; word-break: keep-all; overflow-wrap: anywhere; }
+.deletion > * + * { margin-top: 12px; }
+.deletion .dialog-actions { margin-top: 20px; }
+.delete-preview {
+  padding: 10px 12px; background: var(--bg); border-radius: 10px; white-space: pre-wrap;
+  max-height: 18dvh; overflow: auto;
+}
+.deletion-notice { color: var(--ok); overflow-wrap: anywhere; }

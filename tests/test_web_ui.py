@@ -430,3 +430,165 @@ def test_wiki_summary_owner_review_undo_and_source_navigation(stack, browser):
         assert not errors, errors
     finally:
         ctx.close()
+
+
+def test_owner_deletion_clears_open_tabs_search_and_derived_content(stack, browser):
+    gw, _ = stack
+    headers = sso("user3")
+    api = f"{gw}/u/user3/owner"
+    token = "삭제전파테스트"
+    post(api + "/chat", headers=headers, json={"text": "/remember " + token})
+    source = post(api + "/archive/episodes", headers=headers,
+                  json={"title": "원문경계검증", "topic": "검증", "body": "원문 세부 내용"}).json()
+    summary = post(api + "/archive/summaries", headers=headers,
+                   json={"source_ids": [source["id"]], "title": "파생경계검증"}).json()
+    post(api + "/chat", headers=headers, json={"text": "/wiki 원문경계검증"})
+    ctx, page, errors = open_as(browser, gw, "user3", "/?wiki=" + source["id"], viewport={"width": 390, "height": 844})
+    other_ctx, other, other_errors = open_as(browser, gw, "user3", "/?wiki=" + summary["id"])
+    try:
+        def click(p, label):
+            p.get_by_role("button", name=label, exact=True).click(timeout=5000)
+
+        other.locator(".summary-evidence").wait_for()
+        for tab in (page, other):
+            click(tab, "메모리")
+            tab.get_by_role("dialog").get_by_text(token, exact=True).click()
+        click(page, "메모리 삭제 요청")
+        confirm = page.get_by_role("dialog", name="메모리 삭제 요청")
+        assert confirm.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        assert confirm.get_by_role("button", name="취소").evaluate("el => el === document.activeElement")
+        page.keyboard.press("Escape")
+        page.get_by_role("dialog", name="메모리 정보").wait_for()
+        assert not get(api + "/deletions", headers=headers).json()["items"]
+        click(page, "메모리 삭제 요청")
+        click(page, "삭제 확인")
+        for tab in (page, other):
+            tab.get_by_role("dialog", name="내 메모리").wait_for(timeout=10000)
+            assert token not in tab.get_by_role("dialog").inner_text()
+            click(tab, "닫기")
+        assert token not in get(api + "/chat", headers=headers).text
+        assert get(api + "/archive", params={"q": token}, headers=headers).json()["items"] == []
+
+        # A second window holds the derived summary. One tab holds selected
+        # sources in a dialog, and another has cached the /wiki response.
+        picker = other_ctx.new_page()
+        picker.goto(gw + "/?wiki")
+        picker.get_by_text("실시간 연결됨").wait_for()
+        click(picker, "요약할 문서 선택")
+        picker.get_by_label(source["title"] + " 요약 대상으로 선택").check()
+        click(picker, "선택 문서 요약 (1건)")
+        picker.get_by_role("dialog", name="요약 문서 만들기").wait_for()
+        chat = other_ctx.new_page()
+        chat.goto(gw)
+        chat.get_by_text("실시간 연결됨").wait_for()
+        cached = chat.locator(".md a", has_text=source["title"])
+        cached.first.wait_for()
+        # Let SSE arrive before the POST resolves. The issuing tab must
+        # clear its old document without requesting it a second time.
+        held, rereads = [], []
+
+        def hold_receipt(route):
+            if route.request.method == "POST":
+                held.append((route, route.fetch()))
+            else:
+                route.continue_()
+
+        page.route("**/owner/deletions", hold_receipt)
+        page.on("request", lambda r: rereads.append(r.url) if r.url == api + "/archive/" + source["id"] else None)
+        click(page, "문서 삭제 요청")
+        confirm = page.get_by_role("dialog", name="문서 삭제 요청")
+        assert confirm.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        click(page, "삭제 확인")
+        other.get_by_text("이 문서를 찾을 수 없습니다.").wait_for(timeout=10000)
+        page.locator("#main-h", has_text=source["title"]).wait_for(state="detached", timeout=10000)
+        assert len(held) == 1 and not rereads
+        route, receipt = held[0]
+        route.fulfill(response=receipt)
+        page.wait_for_url(gw + "/?wiki", timeout=10000)
+        assert not other.locator(".summary-evidence, .promotion-panel, .composer").count()
+        picker.get_by_role("dialog").wait_for(state="detached", timeout=10000)
+        picker.get_by_role("button", name="요약할 문서 선택").wait_for()
+        cached.first.wait_for(state="detached", timeout=10000)
+        for tab in (page, other, picker):
+            rendered = tab.locator("main").inner_text()
+            assert source["title"] not in rendered and summary["title"] not in rendered
+        receipts = get(api + "/deletions", headers=headers).json()["items"]
+        assert [r["target_type"] for r in receipts] == ["memory", "archive"]
+        assert summary["id"] in receipts[-1]["affected"]["archive"]
+        assert get(api + "/archive/bundle", headers=headers).json()["integrity_ok"]
+        # Refreshing a withdrawn deep link returns an expected 404.
+        assert not errors, errors
+        assert not [e for e in other_errors if "404" not in e], other_errors
+    finally:
+        other_ctx.close()
+        ctx.close()
+
+
+def test_local_wiki_tracks_only_managed_files_and_removes_copies_outside_wiki(stack, pw, tmp_path):
+    """Use Chromium's isolated origin-private storage. Never open a real folder picker."""
+    gw, _ = stack
+    headers = sso("user2")
+    api = f"{gw}/u/user2/owner"
+    source = post(api + "/archive/episodes", headers=headers,
+                  json={"title": "동기화 확인", "topic": "사본검증", "body": "테스트 본문"}).json()
+    # Chromium's incognito process cannot round-trip an OPFS handle through IndexedDB.
+    ctx = pw.chromium.launch_persistent_context(
+        str(tmp_path / "profile"), executable_path=CHROMIUM,
+        extra_http_headers={"X-Auth-Request-User": "user2", "X-Nixie-Proxy-Secret": PROXY_SECRET})
+    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    try:
+        ctx.add_init_script("""window.showDirectoryPicker = async () =>
+          (await navigator.storage.getDirectory()).getDirectoryHandle("시험폴더", {create: true});""")
+        page.goto(gw + "/?wiki")
+        page.get_by_text("실시간 연결됨").wait_for()
+        page.get_by_role("button", name="로컬 폴더에 저장").click()
+        page.get_by_text("시험폴더", exact=False).first.wait_for(timeout=7000)
+        page.evaluate("""async name => {
+          const folder = await window.showDirectoryPicker();
+          const docs = await folder.getDirectoryHandle('docs');
+          await docs.getFileHandle(name);
+          const file = await docs.getFileHandle('personal.md', {create:true});
+          const writer = await file.createWritable();
+          await writer.write('personal');
+          await writer.close();
+        }""", source["id"] + ".md")
+        page.goto(gw + "/")
+        page.get_by_text("실시간 연결됨").wait_for()
+        result = post(api + "/deletions", headers=headers,
+                      json={"target_type": "archive", "target_id": source["id"], "confirmed": True})
+        assert result.status_code == 200
+
+        def cleaned():
+            return page.evaluate("""async name => {
+              const folder = await window.showDirectoryPicker();
+              const docs = await folder.getDirectoryHandle('docs');
+              const topics = await folder.getDirectoryHandle('topics');
+              const missing = async (dir, key) => {
+                try { await dir.getFileHandle(key); return false; }
+                catch (e) { if (e.name !== 'NotFoundError') throw e; return true; }
+              };
+              const read = async (dir, key) => (await (await dir.getFileHandle(key)).getFile()).text();
+              return await missing(docs, name) && await missing(topics, '사본검증.md')
+                  && !(await read(folder, 'index.md')).includes('동기화 확인')
+                  && await read(docs, 'personal.md') === 'personal';
+            }""", source["id"] + ".md")
+
+        wait_until(cleaned, timeout=8)
+        # The next account in this browser must explicitly connect a new
+        # folder and cannot take ownership of the first account's index.
+        read_index = """async () => {
+          const folder = await window.showDirectoryPicker();
+          return (await (await folder.getFileHandle('index.md')).getFile()).text();
+        }"""
+        before = page.evaluate(read_index)
+        ctx.set_extra_http_headers({"X-Auth-Request-User": "user1", "X-Nixie-Proxy-Secret": PROXY_SECRET})
+        page.goto(gw + "/?wiki")
+        page.get_by_text("실시간 연결됨").wait_for()
+        page.get_by_role("button", name="로컬 폴더에 저장").click(timeout=5000)
+        page.get_by_text("같은 이름의 파일이 있어", exact=False).wait_for(timeout=5000)
+        assert page.evaluate(read_index) == before
+        assert not errors, errors
+    finally:
+        ctx.close()
