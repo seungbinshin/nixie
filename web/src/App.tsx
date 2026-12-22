@@ -4,18 +4,20 @@ import { AgentChat, type Inflight } from "./components/AgentChat";
 import { Panel, type PanelId } from "./components/Panel";
 import { Settings } from "./components/Settings";
 import { Wiki } from "./components/Wiki";
+import { useWikiFolder } from "./components/WikiFolder";
 import type { CharacterId } from "./characters";
 import { IconArrowDown, IconArrowUp, IconMaximize, IconRestore } from "./icons";
 import { applyTheme, cacheTheme } from "./theme";
 import { Approvals, type DecisionState } from "./components/Approvals";
 import { Inbox } from "./components/Inbox";
 import { Memories } from "./components/Memories";
+import { deletionNotice } from "./components/DeletionButton";
 import { RoomList } from "./components/RoomList";
 import { RoomView } from "./components/RoomView";
 import { claimDesktopNotice } from "./notify";
 import { hrefFor, parseRoute, type Route } from "./route";
 import { openStream, type StreamState } from "./stream";
-import type { Approval, Change, ChatMessage, Me, Notice, Profile, RoomDetail, RoomSummary } from "./types";
+import type { Approval, Change, ChatMessage, DeletionReceipt, Me, Notice, Profile, RoomDetail, RoomSummary } from "./types";
 
 type Pane = "rooms" | "main" | "side";
 interface Layout { collapsed: Partial<Record<PanelId, boolean>>; max: PanelId | null }
@@ -70,6 +72,11 @@ export function App() {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [wikiVersion, setWikiVersion] = useState(0);
+  const [deletionVersion, setDeletionVersion] = useState(0);
+  const [deletingDoc, setDeletingDoc] = useState<string | null>(null);
+  const [wikiNotice, setWikiNotice] = useState("");
+  const deletionRevision = useRef(0);
+  const chatRequest = useRef(0);
   const [layout, setLayout] = useState<Layout>(loadLayout);
   const [approvals, setApprovals] = useState<Approval[] | null>(null);
   const [decisions, setDecisions] = useState<Record<string, DecisionState>>({});
@@ -81,6 +88,7 @@ export function App() {
     typeof Notification === "undefined" ? "unsupported" : Notification.permission);
 
   const api = me?.api ?? "";
+  const folderSync = useWikiFolder(api, wikiVersion, deletionVersion, deletionRevision);
   const roomId = route.view === "room" ? route.roomId : null;
   const wikiDoc = route.view === "wiki" ? route.docId : undefined;
   const roomIdRef = useRef(roomId);
@@ -153,10 +161,12 @@ export function App() {
 
   const loadChat = useCallback(async () => {
     if (!api) return;
+    const id = ++chatRequest.current;
     try {
-      setChat((await request<{ messages: ChatMessage[] }>(`${api}/chat`)).messages);
+      const { messages } = await request<{ messages: ChatMessage[] }>(`${api}/chat`);
+      if (id === chatRequest.current) setChat(messages);
     } catch (e) {
-      if (!(e instanceof AuthRequired)) say(`대화: ${message(e)}`);
+      if (id === chatRequest.current && !(e instanceof AuthRequired)) say(`대화: ${message(e)}`);
     }
   }, [api, say]);
 
@@ -228,6 +238,27 @@ export function App() {
   const refs = useRef({ loadRooms, loadRoom, loadChat, loadApprovals, loadNotices });
   refs.current = { loadRooms, loadRoom, loadChat, loadApprovals, loadNotices };
 
+  // Deletions must not wait behind ordinary UI refreshes. Drop entire cached
+  // projections (including unread lists, editor drafts and summary selections).
+  const invalidate = useCallback((revision?: number) => {
+    if (revision && revision <= deletionRevision.current) return;
+    deletionRevision.current = revision || 0;
+    ++chatRequest.current;
+    setChat(null);
+    setInflight([]);
+    if (viewRef.current === "chat") void refs.current.loadChat();
+    setDeletionVersion((v) => v + 1);
+  }, []);
+
+  const onDeleted = useCallback((receipt: DeletionReceipt) => {
+    invalidate(receipt.revision);
+    if (receipt.target_type === "archive") setWikiNotice(deletionNotice(receipt));
+  }, [invalidate]);
+
+  useEffect(() => {
+    if (route.view !== "wiki" || wikiDoc) setWikiNotice("");
+  }, [route.view, wikiDoc]);
+
   const schedule = useCallback((t: Topic | "all") => {
     pending.current.add(t);
     if (flushTimer.current) return;
@@ -253,10 +284,38 @@ export function App() {
 
   useEffect(() => {
     if (!me) return;
-    return openStream(me.stream, {
-      onChange: (c) => schedule(c.topic),
-      onResync: () => schedule("all"),
-      onState: setStream,
+    // An initial hello can race the first GET. A sleeping tab can also miss
+    // notifications. Compare the server's current generation on either path.
+    let check: AbortController | undefined;
+    const reconcile = async () => {
+      check?.abort();
+      check = new AbortController();
+      const { signal } = check;
+      const before = deletionRevision.current;
+      try {
+        const { revision } = await request<{ revision: number }>(
+          `${me.api}/deletions?after=${before}&limit=1`, { signal });
+        if (signal.aborted || before !== deletionRevision.current || revision === before) return;
+        if (revision < before) deletionRevision.current = 0; // a restored disk
+        invalidate(revision);
+      } catch {
+        if (!signal.aborted && before === deletionRevision.current) invalidate();
+      }
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void reconcile();
+    };
+    const onPageShow = (e: PageTransitionEvent) => { if (e.persisted) void reconcile(); };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("pageshow", onPageShow);
+    let initial = true;
+    const close = openStream(me.stream, {
+      onChange: (c) => c.topic === "deletion" ? invalidate(Number(c.ref)) : schedule(c.topic),
+      onResync: () => { invalidate(); void reconcile(); schedule("all"); },
+      onState: (state) => {
+        if (state === "live" && initial) { initial = false; void reconcile(); }
+        setStream(state);
+      },
       checkSession: async () => {
         try {
           await getMe();
@@ -267,7 +326,13 @@ export function App() {
         }
       },
     });
-  }, [me, schedule]);
+    return () => {
+      check?.abort();
+      close();
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("pageshow", onPageShow);
+    };
+  }, [me, schedule, invalidate]);
 
   useEffect(() => {
     const onVisible = () => {
@@ -443,12 +508,12 @@ export function App() {
             <li><kbd>Esc</kbd> 최대화한 영역을 원래 크기로</li>
           </ul>
         </details>
-        {me && <Memories api={me.api} />}
+        {me && <Memories api={me.api} version={deletionVersion} onDeleted={onDeleted} />}
         <button type="button" className="btn btn--small" onClick={() => setSettingsOpen(true)}>꾸미기</button>
         {me && <a className="btn btn--small btn--ghost" href={me.logout_url}>로그아웃</a>}
       </div>
     </header>
-  ), [me, stream, notifyPerm, enableDesktop]);
+  ), [me, stream, notifyPerm, enableDesktop, deletionVersion, onDeleted]);
 
   if (fatal) {
     return (
@@ -515,7 +580,9 @@ export function App() {
             <RoomView room={room} error={roomError} me={me.user} onGoChat={() => navigate(hrefFor({}))} onNavigate={navigate}
                       menuExpanded={menuExpanded} onMenu={toggleMenu} extraTools={mainMax} />
           ) : route.view === "wiki" ? (
-            <Wiki api={api} docId={wikiDoc ?? null} version={wikiVersion} onNavigate={navigate} say={say} />
+            <Wiki key={deletionVersion} api={api} docId={wikiDoc ?? null} version={wikiVersion} onNavigate={navigate}
+                  deleting={!!wikiDoc && deletingDoc === wikiDoc} onPending={setDeletingDoc}
+                  onDeleted={onDeleted} deletionMessage={wikiNotice} folderSync={folderSync} say={say} />
           ) : (
             <AgentChat owner={me.name} profile={profile} messages={chat} inflight={inflight} onSend={send}
                        onCustomize={() => setSettingsOpen(true)} onChoose={choose} onNavigate={navigate}

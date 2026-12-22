@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { ApiError, request } from "../api";
 import { kstFull } from "../time";
 import { hrefFor } from "../route";
+import type { DeletionReceipt } from "../types";
+import { DeletionButton, deletionNotice } from "./DeletionButton";
 import "./Memories.css";
 
 interface Memory {
@@ -23,15 +25,25 @@ type Editor = { kind: "new" } | { kind: "edit" | "replace"; item: Memory };
 const visibility = { private: "나만 보기", trusted: "신뢰한 에이전트와 공유", public: "공개" };
 const localTime = (iso?: string | null) => iso ? kstFull(iso).slice(0, 16).replace(" ", "T") : "";
 
-export function Memories({ api }: { api: string }) {
+interface Props {
+  api: string;
+  version?: number;
+  onDeleted?(receipt: DeletionReceipt): void;
+}
+
+export function Memories({ api, version = 0, onDeleted }: Props) {
   const [open, setOpen] = useState(false);
+  const [notice, setNotice] = useState("");
   return <>
-    <button type="button" className="btn btn--small" data-keep aria-haspopup="dialog" onClick={() => setOpen(true)}>메모리</button>
-    {open && <MemoryDialog key={api} url={api + "/memories"} onClose={() => setOpen(false)} />}
+    <button type="button" className="btn btn--small" data-keep aria-haspopup="dialog"
+            onClick={() => { setNotice(""); setOpen(true); }}>메모리</button>
+    {open && <MemoryDialog key={api + ":" + version} api={api} notice={notice} onClose={() => setOpen(false)}
+                           onDeleted={(receipt) => { setNotice(deletionNotice(receipt)); onDeleted?.(receipt); }} />}
   </>;
 }
 
-function MemoryDialog({ url, onClose }: { url: string; onClose(): void }) {
+function MemoryDialog({ api, notice, onDeleted, onClose }: Props & { notice: string; onClose(): void }) {
+  const url = api + "/memories";
   const ref = useRef<HTMLDialogElement>(null);
   const [items, setItems] = useState<Memory[]>([]);
   const [query, setQuery] = useState("");
@@ -109,10 +121,11 @@ function MemoryDialog({ url, onClose }: { url: string; onClose(): void }) {
 
   const matches = items.filter((m) => (m.text + " " + m.source).toLowerCase().includes(query.trim().toLowerCase()));
   const byId = new Map(items.map((m) => [m.id, m]));
-  const related = (id: string) => byId.get(id)?.text ?? id;
+  const related = (id: string) => byId.get(id)?.text ?? "조회할 수 없는 기록";
   const now = Date.now();
   const status = (m: Memory) => {
     const next = m.superseded_by_id && byId.get(m.superseded_by_id);
+    if (m.superseded_by_id && !next) return "후속 기록 삭제됨";
     if (next && (!next.valid_from || Date.parse(next.valid_from) <= now)) return "대체됨";
     if (m.valid_from && Date.parse(m.valid_from) > now) return "적용 예정";
     if (m.valid_to && Date.parse(m.valid_to) <= now) return "만료";
@@ -125,6 +138,7 @@ function MemoryDialog({ url, onClose }: { url: string; onClose(): void }) {
       <button type="button" className="btn btn--small" disabled={saving} onClick={() => ref.current?.close()}>닫기</button>
     </div>
     {!editor ? <div className="mem-list">
+      {notice && <p className="deletion-notice" role="status">{notice}</p>}
       <p className="muted">고정하거나 확인한 메모리는 질문과 관련이 있을 때 우선 사용합니다.</p>
       <div className="row">
         <input type="search" aria-label="메모리 검색" placeholder="내용 또는 출처 검색" value={query}
@@ -171,6 +185,13 @@ function MemoryDialog({ url, onClose }: { url: string; onClose(): void }) {
       </div>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="dialog-actions">
+        {current && <DeletionButton api={api} kind="memory" id={current.id} preview={current.text} disabled={saving}
+          onDeleted={(receipt) => {
+            setItems([]);
+            setQuery("");
+            reload();
+            onDeleted?.(receipt);
+          }} />}
         <button type="button" className="btn" disabled={saving} onClick={() => show(previous ? { kind: "edit", item: previous } : null)}>취소</button>
         <button className="btn btn--primary" disabled={saving}>{saving ? "저장 중…" : previous ? "대체 저장" : "저장"}</button>
       </div>

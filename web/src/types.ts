@@ -94,8 +94,16 @@ export interface Notice {
 export interface Change {
   seq: number;
   ts: string;
-  topic: "room" | "chat" | "approval" | "notification" | "archive";
+  topic: "room" | "chat" | "approval" | "notification" | "archive" | "deletion";
   ref: string;
+}
+
+export interface DeletionReceipt {
+  target_type: "memory" | "archive";
+  target_id: string;
+  revision: number;
+  requested_at: string;
+  affected: { memory: string[]; archive: string[] };
 }
 
 export interface WikiItem {

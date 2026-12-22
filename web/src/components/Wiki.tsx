@@ -4,8 +4,9 @@ import { hrefFor } from "../route";
 import { kstFull, kstShort } from "../time";
 import { IconBack, IconFollowUp } from "../icons";
 import { Markdown } from "./Markdown";
-import type { WikiDoc, WikiItem, WikiList } from "../types";
-import { canWrite, chooseFolder, folderSupported, savedFolder, syncBundle, type Bundle, type SyncResult } from "../wikiSync";
+import type { DeletionReceipt, WikiDoc, WikiItem, WikiList } from "../types";
+import { DeletionButton } from "./DeletionButton";
+import { WikiFolder, type useWikiFolder } from "./WikiFolder";
 import { emptyFilters, EpisodeDialog, KIND, WikiFilters, WikiMeta } from "./WikiControls";
 import { SOURCE_LIMIT, SummaryDialog, SummaryEvidence, type SummarySource } from "./SummaryControls";
 import { PromotionPanel } from "./PromotionPanel";
@@ -17,11 +18,16 @@ interface Props {
   docId: string | null;
   version: number; // changes when the archive changes (real-time)
   onNavigate(href: string): void;
+  deleting?: boolean;
+  onPending?(id: string | null): void;
+  onDeleted?(receipt: DeletionReceipt): void;
+  deletionMessage?: string;
+  folderSync?: ReturnType<typeof useWikiFolder>;
   say(text: string): void;
 }
 
 /** Work archive as a wiki. Documents are read-only; a follow-up note becomes a new document. */
-export function Wiki({ api, docId, version, onNavigate, say }: Props) {
+export function Wiki({ api, docId, version, onNavigate, deleting, onPending, onDeleted, deletionMessage, folderSync, say }: Props) {
   const [q, setQ] = useState("");
   const [topic, setTopic] = useState("");
   const [filters, setFilters] = useState(emptyFilters);
@@ -36,10 +42,6 @@ export function Wiki({ api, docId, version, onNavigate, say }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState("");
   const [saving, setSaving] = useState(false);
-  const [sync, setSync] = useState<SyncResult | null>(null);
-  const [syncing, setSyncing] = useState(false);
-  const [folder, setFolder] = useState<string | null>(null);
-
   // Cancel both the debounce timer and any in-flight search when the criteria change.
   useEffect(() => {
     if (docId || invalidDates) return;
@@ -74,54 +76,24 @@ export function Wiki({ api, docId, version, onNavigate, say }: Props) {
   useEffect(() => { setSelection(null); }, [api]);
 
   useEffect(() => {
-    if (!docId) return;
+    // SSE can invalidate this entire view before the POST returns. The
+    // originating tab is already withdrawing this document, so don't refetch it.
+    if (!docId || deleting) return;
     const controller = new AbortController();
     const { signal } = controller;
     setError(null);
     request<WikiDoc>(`${api}/archive/${encodeURIComponent(docId)}`, { signal }).then((d) => {
       if (!signal.aborted) setDoc(d);
     }).catch((e) => {
-      if (!signal.aborted) setError(e instanceof ApiError && e.status === 404
+      if (signal.aborted) return;
+      setDoc(null);
+      setSummarizing(false);
+      setNote("");
+      setError(e instanceof ApiError && e.status === 404
         ? "이 문서를 찾을 수 없습니다." : "문서를 불러오지 못했습니다.");
     });
     return () => controller.abort();
-  }, [api, docId, version]);
-
-  // local folder: show the saved folder; sync by itself when the archive changes and permission is still granted
-  useEffect(() => {
-    if (!folderSupported()) return;
-    void savedFolder().then(async (h) => {
-      if (!h) return;
-      setFolder(h.name);
-      if (version > 0 && (await canWrite(h, false))) {
-        try {
-          setSync(await syncBundle(h, await request<Bundle>(`${api}/archive/bundle`)));
-        } catch {
-          /* the next manual sync reports the error */
-        }
-      }
-    });
-  }, [api, version]);
-
-  const runSync = async (pick: boolean) => {
-    setSyncing(true);
-    try {
-      let h = pick ? null : await savedFolder();
-      if (!h) h = await chooseFolder();
-      if (!(await canWrite(h, true))) {
-        say("폴더 쓰기 권한이 없습니다.");
-        return;
-      }
-      setFolder(h.name);
-      const r = await syncBundle(h, await request<Bundle>(`${api}/archive/bundle`));
-      setSync(r);
-      say(`로컬 폴더 '${r.folder}'에 동기화했습니다. 새 파일 ${r.written}개, 원본으로 되돌린 파일 ${r.restored}개.`);
-    } catch (e) {
-      if ((e as DOMException)?.name !== "AbortError") say("로컬 폴더에 저장하지 못했습니다.");
-    } finally {
-      setSyncing(false);
-    }
-  };
+  }, [api, docId, version, deleting]);
 
   const addNote = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -174,20 +146,8 @@ export function Wiki({ api, docId, version, onNavigate, say }: Props) {
         say("에피소드를 보관했습니다.");
         onNavigate(hrefFor({ wiki: id }));
       }} />}
-      {folderSupported() ? (
-        <>
-          <button type="button" className="btn btn--small" disabled={syncing} aria-busy={syncing} onClick={() => void runSync(false)}>
-            {folder ? "로컬 폴더 동기화" : "로컬 폴더에 저장"}
-          </button>
-          {folder && <button type="button" className="btn btn--small btn--ghost" onClick={() => void runSync(true)}>폴더 바꾸기</button>}
-        </>
-      ) : null}
+      {folderSync && <WikiFolder state={folderSync} />}
       <a className="btn btn--small btn--ghost" href={`${api}/archive/export.zip`} download="nixie-wiki.zip">ZIP 내려받기</a>
-      {sync && (
-        <p className="muted small" role="status">
-          '{sync.folder}' 동기화 {kstShort(sync.at)} · 새 파일 {sync.written} · 되돌림 {sync.restored} · 변경 없음 {sync.unchanged}
-        </p>
-      )}
     </div>
   );
 
@@ -204,6 +164,15 @@ export function Wiki({ api, docId, version, onNavigate, say }: Props) {
               <span className="tag tag--lock">보관됨 · 수정 불가</span>
               {doc.kind !== "summary" && <button type="button" className="btn btn--small" aria-haspopup="dialog"
                 onClick={() => setSummarizing(true)}>이 문서 요약</button>}
+              <DeletionButton key={doc.id} api={api} kind="archive" id={doc.id} preview={doc.title} disabled={saving}
+                onPending={onPending}
+                onDeleted={(receipt) => {
+                  setDoc(null);
+                  setList(null);
+                  setSelection(null);
+                  onDeleted?.(receipt);
+                  onNavigate(hrefFor({ wiki: "" }));
+                }} />
             </p>
           )}
         </header>
@@ -251,6 +220,7 @@ export function Wiki({ api, docId, version, onNavigate, say }: Props) {
     <section className="conversation wiki" aria-labelledby="main-h">
       <header className="conv-head">
         <h2 id="main-h" tabIndex={-1}>업무 위키</h2>
+        {deletionMessage && <p role="status" className="deletion-notice">{deletionMessage}</p>}
         <p className="conv-meta">에이전트가 수행한 업무를 자동으로 보관합니다 · 보관 문서는 수정할 수 없습니다
           {list && !list.integrity_ok && <span className="error"> · 무결성 오류</span>}</p>
         {tools}
